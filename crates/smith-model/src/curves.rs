@@ -1,4 +1,4 @@
-//! SketchSmith — curves in the model | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — curves in the model | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A [`CurveRecord`] ties a true curve (`smith_geom::curve::Curve`) to the edges
 //! generated from it. Because the analytic curve is kept, its

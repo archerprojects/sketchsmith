@@ -1,4 +1,4 @@
-//! SketchSmith — file errors | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — file errors | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Errors from reading and writing files. Messages are written to be shown to
 //! the user as they are.
@@ -23,6 +23,13 @@ pub enum IoError {
     /// The file is a SketchSmith file but its contents are inconsistent.
     #[error("the file is damaged: {0}")]
     Damaged(String),
+    /// An export would replace or write into something SketchSmith did not
+    /// write there (the path names it).
+    #[error("{0} holds files SketchSmith did not write; export under another name, or move them")]
+    NotOurs(String),
+    /// A file beyond what an import reads (the message says what).
+    #[error("{0}")]
+    Limit(String),
     /// The model is too large for the format (over 4 GiB).
     #[error("the model is too large to save as .glb (over 4 GiB)")]
     TooLarge,

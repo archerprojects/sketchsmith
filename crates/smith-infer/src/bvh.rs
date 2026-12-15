@@ -1,4 +1,4 @@
-//! SketchSmith — picking BVHs | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — picking BVHs | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A bounding volume hierarchy over every display triangle of a context
 //!, so ray casts for picking and zoom-to-cursor cost a logarithmic
@@ -103,6 +103,7 @@ impl FaceBvh {
                             t,
                             point: origin + dir * t,
                             face: tri.face,
+                            copy: None,
                         });
                     }
                 }
@@ -170,6 +171,17 @@ impl SegmentBvh<VertexId> {
 }
 
 impl<K: Copy> SegmentBvh<K> {
+    /// An index of boxes, each given by its two opposite corners: queries
+    /// visit a box as the segment between them, whose bounds are the box.
+    pub(crate) fn boxes(items: impl IntoIterator<Item = (DVec3, DVec3, K)>) -> Self {
+        Self::build(
+            items
+                .into_iter()
+                .map(|(a, b, key)| Seg { a, b, key })
+                .collect(),
+        )
+    }
+
     fn build(mut segs: Vec<Seg<K>>) -> Self {
         let mut nodes = Vec::with_capacity(segs.len() * 2 / LEAF_SIZE + 1);
         if !segs.is_empty() {

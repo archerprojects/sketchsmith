@@ -1,4 +1,4 @@
-//! SketchSmith — GLB container | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — GLB container | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The binary glTF 2.0 container (glTF 2.0 specification §4.4): a 12-byte
 //! header (`glTF`, version 2, total length), a JSON chunk padded with spaces
@@ -39,6 +39,8 @@ pub(crate) fn write(json: &[u8], bin: &[u8]) -> Result<Vec<u8>, IoError> {
     let json_len = pad4(json.len());
     let bin_len = pad4(bin.len());
     let total = 12 + 8 + json_len + if bin.is_empty() { 0 } else { 8 + bin_len };
+    // Checked before anything is set aside: the format's limit is 4 GiB.
+    len32(total)?;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(MAGIC);
     push_u32(&mut out, VERSION);

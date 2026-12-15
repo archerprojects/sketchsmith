@@ -1,4 +1,4 @@
-//! SketchSmith — draw operations | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — draw operations | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The geometry behind the draw tools. A tool works
 //! out a [`DrawOp`] from clicks, snapping and typed values; [`draw`] builds it
@@ -170,6 +170,9 @@ pub enum DrawOp {
         copies: u32,
         /// Spread the copies within one step (`/N`).
         divide: bool,
+        /// Individual Origins: each piece about its own centre
+        /// ([`crate::modify::transform_each`]).
+        each: bool,
     },
     /// Offset (Inset) a face's outline (see [`crate::shape::offset_face`]).
     Offset {
@@ -425,6 +428,8 @@ pub enum DrawOp {
         /// Rings across the band.
         segments: u32,
     },
+    /// Cut a drain hole through a shell's wall (see [`crate::drain`]).
+    DrainHole(crate::drain::DrainHole),
     /// Move a chain's or selection's points: Space, Circle, Flatten, Smooth
     /// or Relax (see [`crate::tweak`]).
     Tweak(crate::tweak::Tweak),
@@ -559,6 +564,7 @@ impl DrawOp {
             DrawOp::TrimExtend { .. } => "Trim / Extend",
             DrawOp::ExtendToFace { .. } => "Extend to Face",
             DrawOp::Bridge { .. } => "Bridge",
+            DrawOp::DrainHole(_) => "Drain Hole",
             DrawOp::Tweak(t) => match t.kind {
                 crate::tweak::TweakKind::Space => "Space",
                 crate::tweak::TweakKind::Circle => "Circle Loop",
@@ -791,8 +797,15 @@ pub fn draw(entities: &mut Entities, op: &DrawOp) -> Result<DrawReport, ModelErr
             copy,
             copies,
             divide,
+            each,
         } => {
-            crate::modify::transform_items(entities, items, transform, *copy, *copies, *divide)?;
+            if *each {
+                crate::modify::transform_each(entities, items, transform, *copy, *copies, *divide)?;
+            } else {
+                crate::modify::transform_items(
+                    entities, items, transform, *copy, *copies, *divide,
+                )?;
+            }
             Ok(DrawReport::default())
         }
         DrawOp::Offset {
@@ -936,6 +949,10 @@ pub fn draw(entities: &mut Entities, op: &DrawOp) -> Result<DrawReport, ModelErr
             segments,
         } => {
             crate::extend::bridge(entities, a, b, *vertices, *segments)?;
+            Ok(DrawReport::default())
+        }
+        DrawOp::DrainHole(h) => {
+            crate::drain::drain_hole(entities, h)?;
             Ok(DrawReport::default())
         }
         DrawOp::Tweak(t) => {

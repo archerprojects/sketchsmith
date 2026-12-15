@@ -1,4 +1,4 @@
-//! SketchSmith — OBJ reading | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — OBJ reading | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Reads Wavefront OBJ text and its MTL material libraries into plain
 //! values, in the file's own units and axes:

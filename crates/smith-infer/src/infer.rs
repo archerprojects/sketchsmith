@@ -1,4 +1,4 @@
-//! SketchSmith — inference engine | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — inference engine | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Finds the point the cursor means: snapping to geometry,
 //! axis directions, parallels and perpendiculars, tracked points, and locks.
@@ -35,7 +35,7 @@ use smith_geom::plane::Plane;
 use smith_geom::{DVec2, DVec3};
 use smith_model::{EdgeId, Entities, Guide, Pickable};
 
-use crate::bvh::FaceBvh;
+use crate::scene::SceneIndex;
 
 /// Point-snap radius in pixels.
 pub const POINT_PX: f64 = 10.0;
@@ -366,10 +366,8 @@ pub struct Inference {
 
 /// Everything the engine needs for one query.
 pub struct Query<'a> {
-    /// Geometry of the active context.
-    pub entities: &'a Entities,
-    /// Face BVH of the same context.
-    pub bvh: &'a FaceBvh,
+    /// The active context's geometry and its groups'.
+    pub scene: &'a SceneIndex,
     /// Cursor ray origin.
     pub origin: DVec3,
     /// Cursor ray unit direction.
@@ -413,6 +411,8 @@ struct Cand {
     from: Option<DVec3>,
     from2: Option<DVec3>,
     entity: Option<Pickable>,
+    /// The normal of the face it lies on, for a face inside a group.
+    normal: Option<DVec3>,
 }
 
 /// How far from the cursor ray, at depth `t` along it, a point can lie and
@@ -464,7 +464,7 @@ fn ray_segment(o: DVec3, d: DVec3, a: DVec3, b: DVec3) -> (f64, f64, f64, DVec3)
 
 /// Runs inference for one cursor position.
 pub fn infer(q: &Query<'_>) -> Inference {
-    let face_hit = q.bvh.ray_cast(q.origin, q.dir);
+    let face_hit = q.scene.ray_cast(q.origin, q.dir);
     let depth_limit = face_hit.map_or(f64::INFINITY, |h| h.t);
     let visible = |p: DVec3| {
         let t = (p - q.origin).dot(q.dir);
@@ -492,6 +492,7 @@ pub fn infer(q: &Query<'_>) -> Inference {
                     from: None,
                     from2: None,
                     entity,
+                    normal: None,
                 });
             }
         }
@@ -503,17 +504,24 @@ pub fn infer(q: &Query<'_>) -> Inference {
     let reach = ray_reach(q);
     let mut near_edges: Vec<(EdgeId, DVec3, DVec3)> = Vec::new();
     let mut on_edge: Option<Cand> = None;
-    for e in q.entities.edge_ids() {
-        let Some((a, b)) = q.entities.edge_points(e) else {
-            continue;
-        };
+    // Edges that may be in range, from the context and from groups' copies:
+    // a group's edge names the group, and one outside an open group names
+    // nothing.
+    let mut found: Vec<(DVec3, DVec3, Option<Pickable>, EdgeId)> = Vec::new();
+    q.scene.edges_near(
+        q.origin,
+        q.dir,
+        f64::INFINITY,
+        |t| reach.as_ref().map_or(f64::MAX, |r| r(t)),
+        |a, b, copy, e| found.push((a, b, q.scene.resolve(copy, Pickable::Edge(e)), e)),
+    );
+    for (a, b, pe, e) in found {
         if let Some(reach) = &reach {
             let (t, _, gap, _) = ray_segment(q.origin, q.dir, a, b);
             if gap > reach(t) {
                 continue;
             }
         }
-        let pe = Some(Pickable::Edge(e));
         push_point(a, Kind::Endpoint, pe, &mut points);
         push_point(b, Kind::Endpoint, pe, &mut points);
         push_point((a + b) * 0.5, Kind::Midpoint, pe, &mut points);
@@ -533,6 +541,7 @@ pub fn infer(q: &Query<'_>) -> Inference {
                     from: None,
                     from2: None,
                     entity: pe,
+                    normal: None,
                 });
             }
             if let Some(last) = q.last
@@ -555,21 +564,26 @@ pub fn infer(q: &Query<'_>) -> Inference {
             }
         }
     }
-    // Centres and quadrants of true curves.
-    for c in q.entities.curve_ids() {
-        let Some(rec) = q.entities.curve(c) else {
+    // Centres and quadrants of true curves: the context's, and those of
+    // groups' copies near the cursor.
+    let mut curves: Vec<(smith_geom::curve::Curve, Option<Pickable>)> = Vec::new();
+    q.scene.curves_near(
+        q.origin,
+        q.dir,
+        |t| reach.as_ref().map_or(f64::MAX, |r| r(t)),
+        |c, pe| curves.push((c.clone(), pe)),
+    );
+    for (curve, pe) in &curves {
+        let pe = *pe;
+        let Some((centre, quads)) = curve_snaps(curve) else {
             continue;
         };
-        let Some((centre, quads)) = curve_snaps(rec.curve()) else {
-            continue;
-        };
-        let pe = rec.edges().first().map(|e| Pickable::Edge(*e));
         push_point(centre, Kind::Centre, pe, &mut points);
         for p in quads {
             push_point(p, Kind::Quadrant, pe, &mut points);
         }
         if let Some(last) = q.last {
-            for p in tangent_points(rec.curve(), last) {
+            for p in tangent_points(curve, last) {
                 push_point(p, Kind::TangentPoint, pe, &mut points);
             }
         }
@@ -583,8 +597,10 @@ pub fn infer(q: &Query<'_>) -> Inference {
     let mut on_guide: Option<Cand> = None;
     let mut near_guides: Vec<(DVec3, DVec3)> = Vec::new();
     if q.guides {
-        for (g, guide) in q.entities.guides() {
-            let pg = Some(Pickable::Guide(g));
+        for (g, guide) in q.scene.guides() {
+            // A guide laid in from a group, or from outside an open group,
+            // is there to snap to, not to take.
+            let pg = g.map(Pickable::Guide);
             match *guide {
                 Guide::Point { point } => push_point(point, Kind::GuidePoint, pg, &mut points),
                 Guide::Line { point, direction } => {
@@ -605,6 +621,7 @@ pub fn infer(q: &Query<'_>) -> Inference {
                             from: None,
                             from2: None,
                             entity: pg,
+                            normal: None,
                         });
                     }
                 }
@@ -624,15 +641,20 @@ pub fn infer(q: &Query<'_>) -> Inference {
         }
     }
     // Centre of the face under the cursor.
+    // A face of a group names the group (or nothing, outside an open group)
+    // and carries its normal, so tools can still turn or lock to it.
+    let face_entity = face_hit.and_then(|h| q.scene.resolve(h.copy, Pickable::Face(h.face)));
+    let face_normal = face_hit
+        .filter(|h| h.copy.is_some())
+        .and_then(|h| q.scene.face_normal(h.copy, h.face));
     if let Some(hit) = face_hit
-        && let Some(c) = face_centroid(q.entities, hit.face)
+        && let Some(c) = q.scene.face_centroid(hit.copy, hit.face)
     {
-        push_point(
-            c,
-            Kind::FaceCentre,
-            Some(Pickable::Face(hit.face)),
-            &mut points,
-        );
+        let before = points.len();
+        push_point(c, Kind::FaceCentre, face_entity, &mut points);
+        if let Some(p) = points.get_mut(before) {
+            p.normal = face_normal;
+        }
     }
 
     // Where axis lines from two tracking origins cross ("From Points").
@@ -663,6 +685,7 @@ pub fn infer(q: &Query<'_>) -> Inference {
                                     from: Some(*o1),
                                     from2: Some(*o2),
                                     entity: None,
+                                    normal: None,
                                 });
                             }
                         }
@@ -692,7 +715,7 @@ pub fn infer(q: &Query<'_>) -> Inference {
                 from2: None,
                 entity: best_point.and_then(|c| c.entity),
                 locked: true,
-                normal: None,
+                normal: best_point.and_then(|c| c.normal),
             };
         }
         Lock::Plane(plane) => {
@@ -746,6 +769,7 @@ pub fn infer(q: &Query<'_>) -> Inference {
                         from: Some(origin),
                         from2: None,
                         entity: None,
+                        normal: None,
                     });
                 }
             }
@@ -756,13 +780,13 @@ pub fn infer(q: &Query<'_>) -> Inference {
             }
         }
         if let (Some(last), Some(e)) = (q.last, q.reference_edge)
-            && let Some((a, b)) = q.entities.edge_points(e)
+            && let Some((a, b)) = q.scene.own().edge_points(e)
             && let Some(d) = (b - a).try_normalize()
         {
             consider(last, d, Kind::Parallel);
             let n = face_hit
-                .and_then(|h| q.entities.face(h.face))
-                .map_or(q.axes.z, |f| f.plane().normal());
+                .and_then(|h| q.scene.face_normal(h.copy, h.face))
+                .unwrap_or(q.axes.z);
             if let Some(perp) = d.cross(n).try_normalize() {
                 consider(last, perp, Kind::Perpendicular);
             }
@@ -783,9 +807,9 @@ pub fn infer(q: &Query<'_>) -> Inference {
             kind: Kind::OnFace,
             from: None,
             from2: None,
-            entity: Some(Pickable::Face(hit.face)),
+            entity: face_entity,
             locked: false,
-            normal: None,
+            normal: face_normal,
         };
     }
 
@@ -815,7 +839,7 @@ impl Cand {
             from2: self.from2,
             entity: self.entity,
             locked: false,
-            normal: None,
+            normal: self.normal,
         }
     }
 }
@@ -1134,7 +1158,7 @@ mod tests {
 
     struct Scene {
         m: Entities,
-        bvh: FaceBvh,
+        bvh: SceneIndex,
     }
 
     fn scene() -> Scene {
@@ -1152,7 +1176,7 @@ mod tests {
         let frame = CurveFrame::new(v(30.0, 30.0, 0.0), DVec3::X, DVec3::Z).unwrap();
         m.add_curve(Curve::Circle(Circle::new(frame, 5.0).unwrap()), 24)
             .unwrap();
-        let bvh = FaceBvh::build(&m);
+        let bvh = SceneIndex::plain(&m);
         Scene { m, bvh }
     }
 
@@ -1165,8 +1189,7 @@ mod tests {
         axes: &'a DrawingAxes,
     ) -> Query<'a> {
         Query {
-            entities: &s.m,
-            bvh: &s.bvh,
+            scene: &s.bvh,
             origin: v(x, y, 100.0),
             dir: -DVec3::Z,
             cursor: DVec2::new(x * 10.0, -y * 10.0),
@@ -1196,7 +1219,7 @@ mod tests {
             .unwrap();
         s.m.add_guide(Guide::point(v(20.0, 5.0, 0.0)).unwrap())
             .unwrap();
-        s.bvh = FaceBvh::build(&s.m);
+        s.bvh = SceneIndex::plain(&s.m);
         let (f, a) = (SnapFilter::default(), DrawingAxes::default());
 
         let r = infer(&at(&s, 30.0, 12.6, None, &f, &a));
@@ -1307,7 +1330,7 @@ mod tests {
         m.add_line(v(0.0, 0.0, 0.0), v(10.0, 10.0, 0.0)).unwrap();
         m.add_line(v(0.0, 10.0, 0.0), v(10.0, 0.0, 0.0)).unwrap();
         let s = Scene {
-            bvh: FaceBvh::build(&m),
+            bvh: SceneIndex::plain(&m),
             m,
         };
         // The crossing vertex is a real vertex after sticky splitting: Endpoint.
@@ -1478,7 +1501,7 @@ mod tests {
             }
         }
         let s = Scene {
-            bvh: FaceBvh::build(&m),
+            bvh: SceneIndex::plain(&m),
             m,
         };
         let (f, a) = (SnapFilter::default(), DrawingAxes::default());

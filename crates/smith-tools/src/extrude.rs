@@ -1,4 +1,4 @@
-//! SketchSmith — Extrude tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Extrude tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Click a face, move along its normal and click again; or type the distance.
 //! The cursor is held to the line along the face normal through the clicked

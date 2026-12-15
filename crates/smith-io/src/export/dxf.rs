@@ -1,4 +1,4 @@
-//! SketchSmith — DXF export | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — DXF export | v1.1.0 | Tuesday 15 December 2026
 //!
 //! ASCII DXF, version R2000 (AC1015), so the header can name the units
 //! (`$INSUNITS`). Every face goes out as `3DFACE` triangles whose edges

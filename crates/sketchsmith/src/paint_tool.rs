@@ -1,4 +1,4 @@
-//! SketchSmith — the Paint tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — the Paint tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Present-mode painting, apart from the UI so it can be tested.
 //!

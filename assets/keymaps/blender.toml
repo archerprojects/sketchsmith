@@ -1,9 +1,10 @@
 # SketchSmith — Blender keymap preset
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 #
 # Mouse navigation is common to both presets: middle drag orbits,
-# Shift + middle drag pans, the wheel zooms toward the cursor (in Blender this is
-# "Zoom to Mouse Position", here always on).
+# Shift + middle drag or middle + right drag pans, the wheel zooms toward the cursor (in Blender this is
+# "Zoom to Mouse Position", here always on). Shift + wheel orbits, Ctrl + wheel pans; on a
+# touchpad a two-finger drag zooms, with Shift it orbits and with Ctrl it pans.
 #
 # Numpad: the windowing toolkit does not distinguish numpad digits from the
 # top-row digits, so this preset uses Blender's "Emulate Numpad" layout — the
@@ -30,6 +31,9 @@ select_all = "A"
 select_none = "Alt+A"
 toggle_mode = "Tab"
 view_pie = "`"
+pivot_pie = "."
+snap_pie = "Shift+S"
+cursor_to_origin = "Shift+C"
 line_tool = "L"
 # R is Rotate in Blender, so Rectangle moves to Shift+R.
 rectangle_tool = "Shift+R"
@@ -73,6 +77,7 @@ delete = "X"
 quit = "Ctrl+Q"
 # Show the last shape's values in the Operation Inputs again (as Blender).
 adjust_last = "F9"
+command_search = "F3"
 # Rotated Rectangle and Polygon have no default key; add one here, e.g.
 # polygon_tool = "Shift+P"
 

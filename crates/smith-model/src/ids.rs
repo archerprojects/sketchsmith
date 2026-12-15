@@ -1,4 +1,4 @@
-//! SketchSmith — entity keys | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — entity keys | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Every entity is identified by a typed key wrapping a `u64`. Keys are issued
 //! from a per-arena counter that only ever increases, so a key from an erased
@@ -93,4 +93,8 @@ key!(
 key!(
     /// Key of a [`crate::Wrap`].
     WrapId
+);
+key!(
+    /// Key of a [`crate::VertexGroup`].
+    VertexGroupId
 );

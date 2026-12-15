@@ -1,4 +1,4 @@
-//! SketchSmith — SKP model | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — SKP model | v1.1.0 | Tuesday 15 December 2026
 //!
 //! What a `.skp` holds, as [`crate::read`] hands it back: its layers and
 //! materials, every component definition, and the root's entities. Each

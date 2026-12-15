@@ -1,4 +1,4 @@
-//! SketchSmith — STEP export | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — STEP export | v1.1.0 | Tuesday 15 December 2026
 //!
 //! STEP (ISO 10303-21) in the AP214 schema (`AUTOMOTIVE_DESIGN`), written by
 //! hand: one product whose shape holds a body for each connected shell of

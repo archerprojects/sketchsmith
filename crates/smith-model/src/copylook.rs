@@ -1,4 +1,4 @@
-//! SketchSmith — what a copy keeps | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — what a copy keeps | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Copies of loose geometry are drawn afresh (new lines, faces filled as when
 //! drawn), so nothing on the originals comes across by itself.
@@ -153,12 +153,19 @@ impl Entities {
     /// the same point, so pieces that share corners share edges; nothing is
     /// cut where it crosses other geometry, so this is for geometry clear
     /// of what is already here. A face repeating one here is skipped.
+    /// Vertex group weights come across by group name (groups made here
+    /// when missing); a corner meeting a vertex here keeps the larger
+    /// weight in each group.
     pub fn place_copy(&mut self, src: &Entities, m: &DMat4) {
         let normals = DMat3::from_mat4(*m).inverse().transpose();
         let at = |p: DVec3| m.transform_point3(p);
         let mut vmap: HashMap<VertexId, VertexId> = HashMap::new();
         for (v, vertex) in src.vertices.iter() {
-            vmap.insert(v, self.merge_vertex(at(vertex.position())));
+            let to = self.merge_vertex(at(vertex.position()));
+            vmap.insert(v, to);
+            // Weights come across by group name; a point meeting one here
+            // keeps the larger weight in each group.
+            self.merge_named_weights(to, &src.named_weights(v));
         }
         let mut wraps: BTreeMap<WrapId, WrapId> = BTreeMap::new();
         for (w, wrap) in src.wraps.iter() {

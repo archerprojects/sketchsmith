@@ -1,4 +1,4 @@
-//! SketchSmith — Intersect Faces | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Intersect Faces | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`intersect`] runs Intersect Faces on a context's geometry
 //! ([`smith_model::Entities::intersect_faces`]) and reports what it did:

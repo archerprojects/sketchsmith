@@ -1,4 +1,4 @@
-//! SketchSmith — measuring tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — measuring tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The tools that leave guides (see `smith_model::Guide`):
 //!

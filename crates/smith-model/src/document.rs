@@ -1,4 +1,4 @@
-//! SketchSmith — document, definitions and undo | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — document, definitions and undo | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A [`Document`] holds the model root context, the definitions that groups
 //! and components use, and the undo/redo history.
@@ -84,6 +84,10 @@ pub struct Instance {
     pub locked: bool,
     /// Hidden by the user.
     pub hidden: bool,
+    /// The suite material profile this part uses: an index into the
+    /// profiles of [`Document::suite_shared`], carried through from the
+    /// file it came from (SUITE_FORMAT §2, §4). SketchSmith does not edit it.
+    pub profile: Option<u32>,
 }
 
 /// A layer: a named set of geometry, groups and components that can be
@@ -165,6 +169,8 @@ struct Transaction {
     materials: Vec<SharedChange<MaterialId, Material>>,
     /// The model look before and after, when it changed.
     look: Option<(ModelLook, ModelLook)>,
+    /// The `SUITE_shared` root object before and after, when it changed.
+    suite: Option<(Option<String>, Option<String>)>,
     /// Geometry of definitions created (before `None`) or removed (after `None`).
     created_removed: Vec<Change<DefinitionId, Entities>>,
     /// Entity-level changes inside definitions that already existed.
@@ -179,6 +185,7 @@ impl Transaction {
             && self.scenes.is_empty()
             && self.materials.is_empty()
             && self.look.is_none()
+            && self.suite.is_none()
             && self.created_removed.is_empty()
             && self.edited.is_empty()
     }
@@ -198,6 +205,8 @@ pub struct Document {
     pub(crate) look: ModelLook,
     /// The look when the open transaction began.
     look_before: Option<ModelLook>,
+    /// The `SUITE_shared` root object when the open transaction began.
+    suite_before: Option<Option<String>>,
     /// Definitions whose shape or sweep recipe was set in the open
     /// transaction (kept through its hand-edit check).
     recipe_set: std::collections::BTreeSet<DefinitionId>,
@@ -212,6 +221,12 @@ pub struct Document {
     redo: Vec<Transaction>,
     /// Serial given to the last committed step.
     last_serial: u64,
+    /// The `SUITE_shared` extension's root object (JSON text) from the file
+    /// this model came from: the suite's material profiles, carried through
+    /// unchanged when it is saved (SUITE_FORMAT §4). Changed inside a
+    /// transaction (an import brings it), it is part of that step: rolled
+    /// back with it, undone and redone with it.
+    pub(crate) suite_shared: Option<String>,
 }
 
 impl Document {
@@ -220,6 +235,19 @@ impl Document {
         let mut d = Self::default();
         d.layers.insert(Layer::base());
         d
+    }
+
+    // ----- the suite's shared section ---------------------------------------
+
+    /// The `SUITE_shared` root object carried from the file (JSON text).
+    pub fn suite_shared(&self) -> Option<&str> {
+        self.suite_shared.as_deref()
+    }
+
+    /// Sets the `SUITE_shared` root object to carry through: part of the
+    /// open transaction, if there is one.
+    pub fn set_suite_shared(&mut self, json: Option<String>) {
+        self.suite_shared = json;
     }
 
     // ----- materials and look ----------------------------------------------
@@ -1229,6 +1257,7 @@ impl Document {
             layer: None,
             locked: false,
             hidden: false,
+            profile: None,
         }))
     }
 
@@ -1270,6 +1299,7 @@ impl Document {
         self.scenes.begin_journal();
         self.materials.begin_journal();
         self.look_before = Some(self.look);
+        self.suite_before = Some(self.suite_shared.clone());
         for g in self.geometry.values_mut() {
             g.begin_journal();
         }
@@ -1291,6 +1321,11 @@ impl Document {
             return Err(ModelError::Refused(ON_LOCKED_LAYER.into()));
         }
         let name = self.open.take().ok_or(ModelError::NoTransaction)?;
+        // New vertices take weights blended from what was there.
+        self.root.interpolate_new_weights();
+        for g in self.geometry.values_mut() {
+            g.interpolate_new_weights();
+        }
         // A shape or sweep edited by hand is no longer that shape or sweep:
         // its recipe goes, as part of this step. A recipe set in this step
         // is kept.
@@ -1322,6 +1357,11 @@ impl Document {
             .take()
             .filter(|before| *before != self.look)
             .map(|before| (before, self.look));
+        let suite = self
+            .suite_before
+            .take()
+            .filter(|before| *before != self.suite_shared)
+            .map(|before| (before, self.suite_shared.clone()));
         let mut edited = Vec::new();
         for (id, g) in &mut self.geometry {
             if g.journal_open() {
@@ -1350,6 +1390,7 @@ impl Document {
             scenes,
             materials,
             look,
+            suite,
             created_removed,
             edited,
         };
@@ -1390,6 +1431,9 @@ impl Document {
         self.materials.rollback_journal();
         if let Some(before) = self.look_before.take() {
             self.look = before;
+        }
+        if let Some(before) = self.suite_before.take() {
+            self.suite_shared = before;
         }
         Ok(())
     }
@@ -1463,6 +1507,9 @@ impl Document {
         if let Some((before, _)) = t.look {
             self.look = before;
         }
+        if let Some((before, _)) = &t.suite {
+            self.suite_shared.clone_from(before);
+        }
         // Restored geometry and layers: new drawing still goes on the active
         // layer, or on Base if that layer no longer exists.
         self.set_active_layer(self.active_layer);
@@ -1485,6 +1532,9 @@ impl Document {
         self.materials.apply(&t.materials, false);
         if let Some((_, after)) = t.look {
             self.look = after;
+        }
+        if let Some((_, after)) = &t.suite {
+            self.suite_shared.clone_from(after);
         }
         self.set_active_layer(self.active_layer);
         for (id, change) in &t.edited {

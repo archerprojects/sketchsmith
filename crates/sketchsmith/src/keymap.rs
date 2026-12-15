@@ -1,4 +1,4 @@
-//! SketchSmith — keymaps | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — keymaps | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Keyboard bindings: the SketchSmith (default), SketchUp and Blender
 //! presets, or Custom. The
@@ -21,7 +21,8 @@
 //! pressed while it was down. While text is being typed, Space and Tab type as usual.
 //!
 //! Mouse navigation is the same in both presets and is not rebindable:
-//! middle drag orbits, Shift + middle drag pans, the wheel zooms to the cursor.
+//! middle drag orbits, Shift + middle drag or middle + right drag pans, the wheel zooms to the cursor;
+//! Shift + wheel orbits and Ctrl + wheel pans (on a touchpad, a two-finger drag with them).
 //!
 //! **Matching order.** egui matches a chord while ignoring extra Shift and Alt,
 //! so `Z` would also fire on `Shift+Z`. [`Keymap::ordered`] lists chords with
@@ -199,8 +200,27 @@ pub enum Action {
     Parallel,
     /// Cancel the current tool.
     Cancel,
-    /// The Select tool (left button selects).
+    /// The Tweak tool (left button selects; a drag boxes, or moves what is
+    /// selected).
     SelectTool,
+    /// The Select Box tool.
+    SelectBox,
+    /// The Select Lasso tool.
+    SelectLasso,
+    /// The Select Circle tool.
+    SelectCircle,
+    /// Opens the Vertex Groups tab.
+    VertexGroupsTab,
+    /// Invert the selection.
+    InvertSelection,
+    /// Grow the selection by a ring.
+    GrowSelection,
+    /// Shrink the selection by a ring.
+    ShrinkSelection,
+    /// The Loop Select tool.
+    LoopSelect,
+    /// The Ring Select tool.
+    RingSelect,
     /// The Paint tool (Present mode).
     PaintTool,
     /// The Mark Edges tool (Present mode).
@@ -219,12 +239,21 @@ pub enum Action {
     ResetAxes,
     /// The view pie menu (Blender's `~` pie).
     ViewPie,
+    /// The Pivot Point pie (Blender's `.` pie).
+    PivotPie,
+    /// The 3D cursor's snap pie (Blender's Shift+S).
+    SnapPie,
+    /// The 3D cursor to the world origin, and zoom to all (Blender's
+    /// Shift+C).
+    CursorToOrigin,
     /// Undo the last step.
     Undo,
     /// Redo the last undone step.
     Redo,
     /// Show the last shape's values in the Operation Inputs again (Blender F9).
     AdjustLast,
+    /// Search the actions by name and run one (Blender's F3).
+    CommandSearch,
     /// The Line tool.
     LineTool,
     /// The Rectangle tool.
@@ -325,6 +354,8 @@ pub enum Action {
     ExtendFaceTool,
     /// Bridge.
     BridgeTool,
+    /// Drain Hole.
+    DrainHoleTool,
     /// Loft along Path.
     LoftTool,
     /// Loft by Spline.
@@ -357,7 +388,8 @@ pub enum Action {
     UnhideAll,
     /// Add everything connected to the selection.
     SelectConnected,
-    /// Select by Type: choose a type, layer and material to select.
+    /// Select by Condition (was Select by Type): choose a type, layer and
+    /// material to select.
     SelectByType,
     /// Select mode: Vertices.
     SelectVertices,
@@ -456,7 +488,20 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
     (Action::Perspective, "perspective", "Perspective"),
     (Action::Parallel, "parallel", "Parallel"),
     (Action::Cancel, "cancel", "Cancel"),
-    (Action::SelectTool, "select_tool", "Select"),
+    (Action::SelectTool, "select_tool", "Tweak"),
+    (Action::SelectBox, "select_box", "Select Box"),
+    (Action::SelectLasso, "select_lasso", "Select Lasso"),
+    (Action::SelectCircle, "select_circle", "Select Circle"),
+    (
+        Action::VertexGroupsTab,
+        "vertex_groups_tab",
+        "Vertex Groups",
+    ),
+    (Action::InvertSelection, "invert_selection", "Invert"),
+    (Action::GrowSelection, "grow_selection", "Grow"),
+    (Action::ShrinkSelection, "shrink_selection", "Shrink"),
+    (Action::LoopSelect, "loop_select", "Loop Select"),
+    (Action::RingSelect, "ring_select", "Ring Select"),
     (Action::PaintTool, "paint_tool", "Paint"),
     (Action::MarkEdgesTool, "mark_edges_tool", "Mark Edges"),
     (Action::LineStyleTool, "line_style_tool", "Line Style"),
@@ -466,9 +511,17 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
     (Action::AxesTool, "axes_tool", "Axes"),
     (Action::ResetAxes, "reset_axes", "Reset Axes"),
     (Action::ViewPie, "view_pie", "View Pie"),
+    (Action::PivotPie, "pivot_pie", "Pivot Point Pie"),
+    (Action::SnapPie, "snap_pie", "Snap Pie"),
+    (
+        Action::CursorToOrigin,
+        "cursor_to_origin",
+        "Cursor to World Origin",
+    ),
     (Action::Undo, "undo", "Undo"),
     (Action::Redo, "redo", "Redo"),
     (Action::AdjustLast, "adjust_last", "Adjust Last Operation"),
+    (Action::CommandSearch, "command_search", "Command Search"),
     (Action::LineTool, "line_tool", "Line"),
     (Action::RectangleTool, "rectangle_tool", "Rectangle"),
     (
@@ -539,6 +592,7 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
     (Action::BisectorTool, "bisector_tool", "Bisector"),
     (Action::ExtendFaceTool, "extend_face_tool", "Extend to Face"),
     (Action::BridgeTool, "bridge_tool", "Bridge"),
+    (Action::DrainHoleTool, "drain_hole_tool", "Drain Hole"),
     (Action::LoftTool, "loft_tool", "Loft along Path"),
     (Action::LoftSplineTool, "loft_spline_tool", "Loft"),
     (Action::SkinTool, "skin_tool", "Skinning"),
@@ -579,7 +633,11 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
         "select_connected",
         "Select Connected",
     ),
-    (Action::SelectByType, "select_by_type", "Select by Type"),
+    (
+        Action::SelectByType,
+        "select_by_type",
+        "Select by Condition",
+    ),
     (Action::SelectVertices, "select_vertices", "Select Vertices"),
     (Action::SelectEdges, "select_edges", "Select Edges"),
     (Action::SelectFaces, "select_faces", "Select Faces"),

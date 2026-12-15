@@ -1,4 +1,4 @@
-//! SketchSmith — vertex merge grid | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — vertex merge grid | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A uniform spatial hash used to find an existing vertex within `TOL_MERGE` of
 //! a new position. Cells are 0.001 mm cubes, ten times `TOL_MERGE`: a match

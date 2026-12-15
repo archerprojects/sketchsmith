@@ -1,4 +1,4 @@
-//! SketchSmith — paint acceptance tests | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — paint acceptance tests | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Paint follows the face it is on: splitting, healing and rebuilding a
 //! curve keep it; a face moved whole carries it, a stretched face leaves it

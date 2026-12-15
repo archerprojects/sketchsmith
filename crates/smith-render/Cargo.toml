@@ -1,5 +1,5 @@
 # SketchSmith — smith-render crate manifest
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 
 [package]
 name = "smith-render"
@@ -17,6 +17,10 @@ smith-geom.workspace = true
 smith-model.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
+
+[dev-dependencies]
+# Checks the shaders compile, without a GPU (the version wgpu uses).
+naga = { version = "30.0.1", features = ["wgsl-in"] }
 
 [lints]
 workspace = true

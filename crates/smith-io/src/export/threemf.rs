@@ -1,4 +1,4 @@
-//! SketchSmith — 3MF export | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — 3MF export | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A core 3MF package: `[Content_Types].xml`, `_rels/.rels` and
 //! `3D/3dmodel.model`, zipped. The model is in millimetres (Scale 1:N

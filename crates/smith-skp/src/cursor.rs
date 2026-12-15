@@ -1,4 +1,4 @@
-//! SketchSmith — SKP byte cursor | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — SKP byte cursor | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Reading the archive's bytes. Every read is checked against the end of the
 //! data: running off it is a [`Fault::Bounds`], never a panic. Like the

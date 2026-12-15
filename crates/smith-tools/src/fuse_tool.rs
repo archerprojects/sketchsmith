@@ -1,4 +1,4 @@
-//! SketchSmith — Fuse tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Fuse tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Click the base, then the target: two closed groups, or two faces on one
 //! plane. Fuse runs at once with the Operation in Operation Inputs (Union,

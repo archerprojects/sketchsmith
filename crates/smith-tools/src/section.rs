@@ -1,4 +1,4 @@
-//! SketchSmith — Section Plane tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Section Plane tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Hover a face and the plane lies on it; elsewhere it lies flat on the
 //! drawing axes, or on the plane the arrow keys choose. Click to place it:

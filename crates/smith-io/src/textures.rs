@@ -1,4 +1,4 @@
-//! SketchSmith — texture images | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — texture images | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Import** ([`load_image`]): a material's image is a PNG or JPEG file,
 //! kept byte for byte (no re-encoding, no quality lost); only its size is

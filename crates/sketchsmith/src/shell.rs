@@ -1,4 +1,4 @@
-//! SketchSmith — UI layout shell | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — UI layout shell | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The application layout:
 //!
@@ -9,7 +9,7 @@
 //!   Snapping box.
 //! * **Operations Bar** — a slim strip on the right or left window edge (View
 //!   menu), in the canvas's background colour, with one tab per panel:
-//!   Geometry, Items and Layers in Edit mode; Styles and Render in Present
+//!   Geometry, Items, Layers and Vertex Groups in Edit mode; Styles and Render in Present
 //!   mode. Each mode remembers its own open tab. A tab opens its panel over the canvas edge when the pointer rests
 //!   on it or it is clicked; one panel shows at a time.
 //! * **Operation Inputs** — a fixed box in the canvas's bottom corner on the
@@ -49,7 +49,9 @@ use smith_render::renderer::FaceStyle;
 
 use crate::APP_NAME;
 use crate::autosave::{self, Autosave, Recovery};
-use crate::canvas::{Canvas, Dialog, Mode, NavTool, ViewPrefs, WorkTool};
+use crate::canvas::{
+    Canvas, Dialog, Mode, NavTool, SelectShape, VertexGroupSpecial, ViewPrefs, WorkTool,
+};
 use crate::files::{Discard, Files, Purpose, SaveStatus, Waker, next_version};
 use crate::icons;
 use crate::keymap::{Action, Binding, Chord, HoldKey, Keymap, Preset, TapKey};
@@ -94,19 +96,31 @@ const DISPLAY_STYLES: &[(&str, FaceStyle)] = &[
     ("X-Ray", FaceStyle::XRay),
 ];
 
-/// The Select row, repeated at the top of the Items panel.
+/// The Select group, pinned at the foot of every panel.
+/// In the suite's order, Cut, Copy and Paste after Select None.
 const SELECT_ROW: &[&str] = &[
-    "Select",
+    "Tweak",
     "Select Vertices",
     "Select Edges",
     "Select Faces",
+    "Select Box",
+    "Select Lasso",
+    "Select Circle",
     "Select All",
     "Select None",
-    "Select Connected",
-    "Select by Type",
     "Cut",
     "Copy",
     "Paste",
+    "Invert",
+    "Select Connected",
+    "Grow",
+    "Shrink",
+    "Loop Select",
+    "Ring Select",
+    "Select by Condition",
+    "Hide",
+    "Show",
+    "Vertex Groups",
     "Undo",
     "Redo",
 ];
@@ -120,8 +134,21 @@ fn select_mode_number(kind: SelectKind) -> u8 {
     }
 }
 
-/// The Select row's buttons Present mode leaves out: they change geometry.
-const EDIT_ONLY: &[&str] = &["Cut", "Copy", "Paste"];
+/// The Select group's buttons Present mode leaves out: they change geometry
+/// or work on Edit mode's items.
+const EDIT_ONLY: &[&str] = &[
+    "Cut",
+    "Copy",
+    "Paste",
+    "Invert",
+    "Grow",
+    "Shrink",
+    "Loop Select",
+    "Ring Select",
+    "Hide",
+    "Show",
+    "Vertex Groups",
+];
 
 /// The select-mode icons in the Select row.
 const SELECT_MODES: &[&str] = &["Select Vertices", "Select Edges", "Select Faces"];
@@ -131,17 +158,28 @@ const EDIT_GROUPS: &[ToolGroup] = &[
     ToolGroup {
         title: "Select",
         tools: &[
-            tool("Sel", "Select"),
+            tool("Tw", "Tweak"),
             tool("SV", "Select Vertices"),
             tool("SE", "Select Edges"),
             tool("SF", "Select Faces"),
+            tool("SB", "Select Box"),
+            tool("SL", "Select Lasso"),
+            tool("SCi", "Select Circle"),
             tool("SA", "Select All"),
             tool("SN", "Select None"),
-            tool("SC", "Select Connected"),
-            tool("ST", "Select by Type"),
             tool("Ct", "Cut"),
             tool("Cy", "Copy"),
             tool("Pa", "Paste"),
+            tool("Inv", "Invert"),
+            tool("SC", "Select Connected"),
+            tool("Gr", "Grow"),
+            tool("Sh", "Shrink"),
+            tool("LS", "Loop Select"),
+            tool("RS", "Ring Select"),
+            tool("ST", "Select by Condition"),
+            tool("Hi", "Hide"),
+            tool("Sw", "Show"),
+            tool("VG", "Vertex Groups"),
             tool("Un", "Undo"),
             tool("Re", "Redo"),
         ],
@@ -215,6 +253,7 @@ const EDIT_GROUPS: &[ToolGroup] = &[
             tool("LP", "Loft along Path"),
             tool("Sk", "Skinning"),
             tool("Br", "Bridge"),
+            tool("DH", "Drain Hole"),
         ],
     },
     ToolGroup {
@@ -293,6 +332,10 @@ pub struct Shell {
     quit_requested: bool,
     /// Actions taken from raw input before egui saw it (see `intercept_keys`).
     queued: Vec<Action>,
+    /// The Vertex Groups list's filter and size.
+    vg_list: VgListUi,
+    /// The pinned Select group's height, measured last frame.
+    pinned_select_h: f32,
     /// The action waiting for a key to be pressed (Preferences → Keys).
     key_capture: Option<Action>,
     /// Space or Tab held down for a hold chord, and whether a key was
@@ -331,10 +374,40 @@ pub struct Shell {
     renaming_scene: Option<(smith_model::SceneId, String)>,
     /// The import window, while it is open: the format and the choices.
     import: Option<(ImportFormat, ImportOptions)>,
-    /// A `.glb` another program made, met by Open: asks to import it.
-    foreign: Option<PathBuf>,
+    /// A `.glb` another program made, met by Open, and the suite
+    /// application that made it, if one did: asks to import it (or to open
+    /// it there).
+    foreign: Option<(PathBuf, Option<&'static str>)>,
     /// The export window, while it is open.
     export: Option<ExportWindow>,
+    /// F3's command search, while it is open.
+    search: Option<CommandSearch>,
+}
+
+/// F3's command search: the text typed, the highlighted result, and whether
+/// the text field has had its one focus request.
+#[derive(Default)]
+struct CommandSearch {
+    query: String,
+    index: usize,
+    focused: bool,
+}
+
+/// The actions whose names hold every word of `query` (any case), names
+/// that begin with it first, each part in the Keys list's order. Command
+/// Search itself is left out.
+fn command_matches(query: &str) -> Vec<Action> {
+    let query = query.trim().to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let found = crate::keymap::ACTIONS.iter().filter(|(a, _, label)| {
+        let label = label.to_lowercase();
+        *a != Action::CommandSearch && words.iter().all(|w| label.contains(w))
+    });
+    let (mut first, rest): (Vec<Action>, Vec<Action>) = found
+        .map(|(a, _, _)| *a)
+        .partition(|a| a.label().to_lowercase().starts_with(&query));
+    first.extend(rest);
+    first
 }
 
 /// File → Export's window: the format, the choices so far, and how many
@@ -400,6 +473,8 @@ impl Shell {
             show_about: false,
             quit_requested: false,
             queued: Vec::new(),
+            vg_list: VgListUi::default(),
+            pinned_select_h: 96.0,
             key_capture: None,
             held: None,
             key_conflict: None,
@@ -420,6 +495,7 @@ impl Shell {
             export: None,
             import: None,
             foreign: None,
+            search: None,
         };
         if let Some(path) = open {
             shell.open_path(&path);
@@ -432,6 +508,7 @@ impl Shell {
             .copied()
             .unwrap_or_default();
         shell.canvas.set_select_kind(kind);
+        shell.canvas.set_pivot_point(shell.settings.pivot_point);
         shell
     }
 
@@ -537,6 +614,7 @@ impl Shell {
         self.files.path = path;
         self.files.name = None;
         self.files.newer = false;
+        self.files.suite_newer = false;
         self.files
             .mark_saved(self.canvas.revision(), self.canvas.axes_serial());
         self.autosave.clear();
@@ -549,8 +627,8 @@ impl Shell {
         (self.canvas.revision(), self.canvas.axes_serial())
     }
 
-    /// Writes this session's autosave copy now.
-    fn autosave_now(&mut self) {
+    /// Writes this session's autosave copy now. Returns whether it was written.
+    fn autosave_now(&mut self) -> bool {
         let view = self.canvas.saved_view();
         let axes = self.canvas.saved_axes();
         if self.autosave.write(
@@ -561,8 +639,11 @@ impl Shell {
             self.files.path.as_deref(),
         ) {
             self.autosaved = Some(self.model_state());
+            self.autosave_due = None;
+            return true;
         }
         self.autosave_due = None;
+        false
     }
 
     /// Autosave: once the model has unsaved changes not yet copied, a copy is
@@ -596,8 +677,9 @@ impl Shell {
     }
 
     /// Restores the newest crashed session's work as the open model. It is
-    /// marked unsaved (it differs from any file) and copied again at once, so
-    /// it is never unprotected; the old copy is then deleted.
+    /// marked unsaved (it differs from any file) and copied again at once. The
+    /// old copy is deleted only once the new copy is written (or the work is
+    /// saved or discarded), so the work always has a copy.
     fn recover_first(&mut self) {
         let r = self.recover.remove(0);
         match smith_io::open(&r.model) {
@@ -609,8 +691,18 @@ impl Shell {
                     .set_mode(if f.present { Mode::Present } else { Mode::Edit });
                 self.reset_file(r.meta.source.clone());
                 self.files.mark_saved(u64::MAX, u64::MAX);
-                self.autosave_now();
-                self.autosave.forget(&r);
+                self.autosave.adopt(r.clone());
+                if !self.autosave_now() {
+                    self.files.notify(
+                        "Recovered work not copied yet",
+                        format!(
+                            "The recovered work could not be copied again just now. The \
+                             earlier copy of “{}” is kept until the work is copied or \
+                             saved.",
+                            r.display_name()
+                        ),
+                    );
+                }
                 log::info!("recovered work from {}", r.model.display());
             }
             Err(e) => self.files.notify(
@@ -635,7 +727,9 @@ impl Shell {
     /// Saves to `path`, asking first when it is the open file and a newer
     /// SketchSmith wrote it. `then` runs after a successful save.
     fn save_over(&mut self, path: PathBuf, then: Option<Discard>) {
-        if self.files.newer && self.files.path.as_deref() == Some(path.as_path()) {
+        if (self.files.newer || self.files.suite_newer)
+            && self.files.path.as_deref() == Some(path.as_path())
+        {
             self.files.newer_prompt = Some((path, then));
             return;
         }
@@ -718,6 +812,7 @@ impl Shell {
                     .set_mode(if f.present { Mode::Present } else { Mode::Edit });
                 self.reset_file(Some(path.to_path_buf()));
                 self.files.newer = opened.newer;
+                self.files.suite_newer = opened.suite_newer;
                 if !opened.warnings.is_empty() {
                     self.files
                         .notify("Opened with warnings", opened.warnings.join("\n\n"));
@@ -727,7 +822,15 @@ impl Shell {
                 log::info!("opened {}", path.display());
             }
             // Another program's .glb is offered as an import instead.
-            Err(smith_io::IoError::Foreign) => self.foreign = Some(path.to_path_buf()),
+            // Another program's .glb is offered as an import instead; a
+            // suite application's, also to open in that application.
+            Err(smith_io::IoError::Foreign) => {
+                let app = smith_io::owner::owner(path)
+                    .ok()
+                    .and_then(smith_io::owner::Owner::app_name)
+                    .filter(|a| *a != APP_NAME);
+                self.foreign = Some((path.to_path_buf(), app));
+            }
             Err(e) => {
                 if !path.exists() {
                     self.recent.remove(path);
@@ -780,9 +883,11 @@ impl Shell {
                 }
                 Action::SaveVersion if !self.files.busy() => self.save_version(),
                 Action::Quit => self.request(Discard::Quit),
+                Action::CommandSearch => self.search = Some(CommandSearch::default()),
                 _ => {}
             }
         }
+        self.files.poll_open_with();
         if let Some((purpose, answer)) = self.files.poll() {
             match (purpose, answer) {
                 (Purpose::Open, Some(path)) => self.open_path(&path),
@@ -892,7 +997,11 @@ impl Shell {
             let mut choice = None;
             egui::Modal::new(egui::Id::new("newer_version")).show(ui.ctx(), |ui| {
                 ui.set_max_width(400.0);
-                ui.label("THIS FILE WAS CREATED BY A NEWER VERSION OF SKETCHSMITH. Saving it with your current version may remove some features designed by the newer version.");
+                ui.label(if self.files.newer {
+                    "THIS FILE WAS CREATED BY A NEWER VERSION OF SKETCHSMITH. Saving it with your current version may remove some features designed by the newer version."
+                } else {
+                    "THIS FILE'S SHARED SUITE SECTION IS A NEWER VERSION THAN THIS SKETCHSMITH KNOWS. Saving it may remove some settings the suite's other applications added."
+                });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
@@ -964,45 +1073,150 @@ impl Shell {
         self.export_window(ui);
         self.import_window(ui);
         self.foreign_window(ui);
+        self.search_window(ui);
     }
 
-    /// Open met a `.glb` another program made: Yes imports it into this
-    /// model as meshes, with the glTF import's last choices.
-    fn foreign_window(&mut self, ui: &mut Ui) {
-        let Some(path) = &self.foreign else {
+    /// F3's command search: a box at the top of the window; typing filters
+    /// the actions by name, each shown with its key. Up and Down move the
+    /// highlight, Enter or a click runs it, Esc or a click outside closes.
+    fn search_window(&mut self, ui: &mut Ui) {
+        let Some(search) = &mut self.search else {
             return;
         };
+        let matches = command_matches(&search.query);
+        let (up, down, enter) = ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+            )
+        });
+        let last = matches.len().saturating_sub(1);
+        if down {
+            search.index = (search.index + 1).min(last);
+        }
+        if up {
+            search.index = search.index.saturating_sub(1);
+        }
+        search.index = search.index.min(last);
+        let mut chosen = enter.then(|| matches.get(search.index).copied()).flatten();
+        let keymap = &self.keymap;
+        let modal = egui::Modal::new(egui::Id::new("command_search")).show(ui.ctx(), |ui| {
+            ui.set_width(380.0);
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut search.query)
+                    .hint_text("Search")
+                    .desired_width(f32::INFINITY),
+            );
+            if !search.focused {
+                field.request_focus();
+                search.focused = true;
+            }
+            if field.changed() {
+                search.index = 0;
+            }
+            ui.add_space(4.0);
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                if matches.is_empty() {
+                    ui.weak("No Matching Commands");
+                }
+                for (n, action) in matches.iter().enumerate() {
+                    let mut button = Button::new(action.label())
+                        .selected(n == search.index)
+                        .frame_when_inactive(false)
+                        .min_size(Vec2::new(ui.available_width(), 0.0));
+                    if let Some(keys) = keymap.label(*action) {
+                        button = button.right_text(keys);
+                    }
+                    let response = ui.add(button);
+                    if n == search.index && (up || down) {
+                        response.scroll_to_me(None);
+                    }
+                    if response.clicked() {
+                        chosen = Some(*action);
+                    }
+                }
+            });
+        });
+        if let Some(action) = chosen {
+            self.search = None;
+            let ctx = ui.ctx().clone();
+            self.run(&ctx, action);
+        } else if modal.should_close() {
+            self.search = None;
+        }
+    }
+
+    /// Open met a `.glb` that is not SketchSmith's. Another suite
+    /// application's file asks, as the suite words it: Open In that
+    /// application (the desktop's Open With chooser), Import Here, or
+    /// Cancel. Another program's asks Made by Another Program: Yes imports
+    /// it into this model as meshes, with the glTF import's last choices.
+    fn foreign_window(&mut self, ui: &mut Ui) {
+        let Some((path, app)) = &self.foreign else {
+            return;
+        };
+        let app = *app;
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |n| n.to_string_lossy().into(),
         );
-        let mut choice = None;
+        // Import here, open elsewhere, or neither.
+        let mut choice: Option<Option<bool>> = None;
         let modal = egui::Modal::new(egui::Id::new("foreign_glb")).show(ui.ctx(), |ui| {
             ui.set_max_width(400.0);
-            ui.heading("Made by Another Program");
-            ui.add_space(6.0);
-            ui.label(format!(
-                "{name} was made by another program. Import it into this model as meshes?"
-            ));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Yes").clicked() {
-                    choice = Some(true);
+            match app {
+                Some(app) => {
+                    ui.heading(format!("{app} File"));
+                    ui.add_space(6.0);
+                    ui.label(smith_io::owner::question(app));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("Open In {app}")).clicked() {
+                            choice = Some(Some(false));
+                        }
+                        if ui.button("Import Here").clicked() {
+                            choice = Some(Some(true));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(None);
+                        }
+                    });
                 }
-                if ui.button("No").clicked() {
-                    choice = Some(false);
+                None => {
+                    ui.heading("Made by Another Program");
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "{name} was made by another program. Import it into this model as meshes?"
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            choice = Some(Some(true));
+                        }
+                        if ui.button("No").clicked() {
+                            choice = Some(None);
+                        }
+                    });
                 }
-            });
+            }
         });
         if modal.should_close() && choice.is_none() {
-            choice = Some(false);
+            choice = Some(None);
         }
-        if let Some(yes) = choice
-            && let Some(path) = self.foreign.take()
-            && yes
-        {
-            let options = self.settings.imports.get(ImportFormat::Gltf);
-            self.import_from(&path, ImportFormat::Gltf, &options);
+        let Some(choice) = choice else {
+            return;
+        };
+        let Some((path, _)) = self.foreign.take() else {
+            return;
+        };
+        match choice {
+            Some(true) => {
+                let options = self.settings.imports.get(ImportFormat::Gltf);
+                self.import_from(&path, ImportFormat::Gltf, &options);
+            }
+            Some(false) => self.files.open_with(path),
+            None => {}
         }
     }
 
@@ -1871,6 +2085,17 @@ impl Shell {
         for action in std::mem::take(&mut self.queued) {
             self.run(ui.ctx(), action);
         }
+        // Esc while a vertex group is being renamed cancels the rename. The
+        // toolkit lets go of the field's focus before the canvas runs, so
+        // the key is taken here, first, and remembered for the field (the
+        // canvas would otherwise take it as its own Cancel).
+        let renaming: Option<u64> =
+            ui.data_mut(|d| d.get_temp(egui::Id::new("vertex_group_renaming")));
+        if let Some(id) = renaming
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(("vertex_group_esc", id)), true));
+        }
         Panel::top("top_bar")
             .resizable(false)
             .show(ui, |ui| self.top_bar(ui));
@@ -2049,6 +2274,52 @@ impl Shell {
             (l.faces, l.back_edges) = (faces, back);
             self.canvas.set_look(l);
         }
+        ui.separator();
+        self.pivot_dropdown(ui);
+    }
+
+    /// The Pivot Point setting on the top bar: the
+    /// current choice's icon with a dropdown of all six; `.` opens the same
+    /// choices as a pie.
+    fn pivot_dropdown(&mut self, ui: &mut Ui) {
+        let current = self.canvas.pivot_point();
+        let r = ui
+            .add(Button::new("").min_size(egui::vec2(40.0, 22.0)))
+            .on_hover_text(format!("Pivot Point: {} (.)", current.name()));
+        let colour = ui.visuals().text_color();
+        let icon =
+            egui::Rect::from_min_size(r.rect.min + egui::vec2(2.0, 1.0), egui::vec2(20.0, 20.0));
+        icons::paint(ui.painter(), icon, current.name(), colour);
+        // The dropdown's triangle, drawn (the font has no ▾).
+        let c = egui::pos2(r.rect.right() - 9.0, r.rect.center().y);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                c + egui::vec2(-4.0, -2.0),
+                c + egui::vec2(4.0, -2.0),
+                c + egui::vec2(0.0, 3.0),
+            ],
+            colour,
+            egui::Stroke::NONE,
+        ));
+        Popup::menu(&r).show(|ui| {
+            for p in crate::canvas::PivotPoint::ALL {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                    icons::paint(ui.painter(), rect, p.name(), ui.visuals().text_color());
+                    if ui.selectable_label(p == current, p.name()).clicked() {
+                        self.canvas.set_pivot_point(p);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        // The pie and the bottom bar's Pivot Active change it too: keep the
+        // settings in step.
+        if self.canvas.pivot_point() != self.settings.pivot_point {
+            self.settings.pivot_point = self.canvas.pivot_point();
+            self.settings.save(&self.paths.config);
+        }
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
@@ -2063,6 +2334,42 @@ impl Shell {
         ui.checkbox(&mut self.settings.show_guides, "Guides");
         ui.checkbox(&mut self.settings.show_section_planes, "Section Planes");
         ui.checkbox(&mut self.settings.section_cuts, "Section Cuts");
+        // The 3D cursor's fields in Operation Inputs.
+        let mut cursor = self.canvas.cursor_panel();
+        if ui
+            .add_enabled(self.canvas.mode() == Mode::Edit, egui::Checkbox::new(&mut cursor, "3D Cursor"))
+            .on_hover_text("The 3D Cursor's Location and Rotation in Operation Inputs · Shift+right-click places it")
+            .changed()
+        {
+            self.canvas.set_cursor_panel(cursor);
+        }
+        // Blender's edit-mode overlay of that name, with Zero Weights.
+        let mut weights = self.canvas.show_weights();
+        if ui
+            .add_enabled(
+                self.canvas.mode() == Mode::Edit,
+                egui::Checkbox::new(&mut weights, "Vertex Group Weights"),
+            )
+            .on_hover_text("Display Weights in Edit Mode")
+            .changed()
+        {
+            self.canvas.set_show_weights(weights);
+        }
+        if weights {
+            ui.horizontal(|ui| {
+                ui.add_space(18.0);
+                ui.label("Zero Weights");
+                let mut zero = self.canvas.zero_weights();
+                for z in crate::canvas::ZeroWeights::ALL {
+                    ui.selectable_value(&mut zero, z, z.name());
+                }
+                if zero != self.canvas.zero_weights() {
+                    self.canvas.set_zero_weights(zero);
+                }
+            })
+            .response
+            .on_hover_text("Display Unweighted Vertices");
+        }
         let mut open = self.settings.sidebar_open;
         let label = match self.keymap.label(Action::ToggleSidebar) {
             Some(k) => format!("Sidebar ({k})"),
@@ -2130,18 +2437,6 @@ impl Shell {
                     self.settings.sidebar_open = true;
                 }
                 self.settings.save(&self.paths.config);
-            }
-            ui.separator();
-            let mut pivot = self.canvas.pivot_active();
-            if ui
-                .toggle_value(&mut pivot, "Pivot Active")
-                .on_hover_text(
-                    "Rotate, Scale, Mirror and Flip Along work around the Pivot · \
-                     right-click to place it",
-                )
-                .changed()
-            {
-                self.canvas.set_pivot_active(pivot);
             }
             ui.separator();
             let status = self
@@ -2295,6 +2590,10 @@ impl Shell {
             let count = groups.len();
             for (gi, group) in groups.iter().enumerate() {
                 if group.floating.is_some() || (group.tools.is_empty() && !self.customising) {
+                    continue;
+                }
+                // The Select group is pinned at every panel's foot instead.
+                if group.title == "Select" && !self.customising {
                     continue;
                 }
                 self.group_header(ui, gi, count, group, &mut change);
@@ -2493,6 +2792,14 @@ impl Shell {
     }
 
     /// A panel button showing the tool's icon (or its short label if it has none).
+    /// Whether shape `shape` of the Select tool is the active tool.
+    fn shape_active(&self, shape: SelectShape) -> bool {
+        self.canvas.nav_tool() == NavTool::None
+            && self.canvas.tool() == WorkTool::Select
+            && self.canvas.select_shape() == shape
+            && !self.canvas.selecting_by_type()
+    }
+
     fn tool_button(&mut self, ui: &mut Ui, slot: &ToolSlot) {
         let size = Vec2::splat(TOOL_BUTTON_SIZE);
         let action = panel_action(slot.name);
@@ -2500,7 +2807,20 @@ impl Shell {
         let tool = self.canvas.tool();
         let active = match action {
             Some(Action::SelectTool) => {
-                nav == NavTool::None && tool == WorkTool::Select && !self.canvas.selecting_by_type()
+                nav == NavTool::None
+                    && tool == WorkTool::Select
+                    && self.canvas.select_shape() == SelectShape::Tweak
+                    && !self.canvas.selecting_by_type()
+            }
+            Some(Action::SelectBox) => self.shape_active(SelectShape::Box),
+            Some(Action::SelectLasso) => self.shape_active(SelectShape::Lasso),
+            Some(Action::SelectCircle) => self.shape_active(SelectShape::Circle),
+            Some(Action::LoopSelect) => self.shape_active(SelectShape::Loop),
+            Some(Action::RingSelect) => self.shape_active(SelectShape::Ring),
+            Some(Action::VertexGroupsTab) => {
+                self.canvas.mode() == Mode::Edit
+                    && self.settings.sidebar_open
+                    && self.settings.sidebar_tab == VERTEX_GROUPS_TAB
             }
             Some(Action::SelectByType) => nav == NavTool::None && self.canvas.selecting_by_type(),
             Some(Action::SelectVertices) => self.canvas.select_kind() == SelectKind::Vertices,
@@ -2521,10 +2841,21 @@ impl Shell {
         let enabled = match action {
             Some(Action::Undo) => self.canvas.can_undo(),
             Some(Action::Redo) => self.canvas.can_redo(),
-            // The select modes are Edit mode's.
-            Some(Action::SelectVertices | Action::SelectEdges | Action::SelectFaces) => {
-                self.canvas.mode() == Mode::Edit
-            }
+            // The select modes, Hide and Show and the vertex groups are
+            // Edit mode's.
+            Some(
+                Action::SelectVertices
+                | Action::SelectEdges
+                | Action::SelectFaces
+                | Action::Hide
+                | Action::Unhide
+                | Action::VertexGroupsTab
+                | Action::InvertSelection
+                | Action::GrowSelection
+                | Action::ShrinkSelection
+                | Action::LoopSelect
+                | Action::RingSelect,
+            ) => self.canvas.mode() == Mode::Edit,
             Some(_) => true,
             None => false,
         };
@@ -2554,7 +2885,7 @@ impl Shell {
                 }
             }
             None => {
-                response.on_disabled_hover_text(format!("{} — not available yet", slot.name));
+                response.on_disabled_hover_text(format!("{} — Not Available Yet", slot.name));
             }
         }
     }
@@ -3032,7 +3363,7 @@ impl Shell {
     /// The tabs for the current mode.
     fn tabs(&self) -> &'static [&'static str] {
         match self.canvas.mode() {
-            Mode::Edit => &["Geometry", "Items", "Layers"],
+            Mode::Edit => &["Geometry", "Items", "Layers", "Vertex Groups"],
             Mode::Present => &["Styles", "Materials", "Render"],
         }
     }
@@ -3048,6 +3379,11 @@ impl Shell {
         if open {
             self.shown_tab = self.tab();
         }
+        // Operation Inputs shows Weight, and the canvas Show Weights, while
+        // the Vertex Groups tab is open.
+        self.canvas.set_vertex_groups_open(
+            open && self.canvas.mode() == Mode::Edit && self.tab() == VERTEX_GROUPS_TAB,
+        );
         let out =
             ui.ctx()
                 .animate_bool_with_time(egui::Id::new("panel_slide"), open, PANEL_SLIDE_SECS);
@@ -3094,24 +3430,68 @@ impl Shell {
                     .show(ui, |ui| {
                         ui.set_width(PANEL_WIDTH - 12.0);
                         ui.set_height(height);
-                        match (mode, tab) {
-                            (Mode::Edit, 0) => self.panel_contents(ui),
-                            (Mode::Edit, 1) => {
-                                ScrollArea::vertical().show(ui, |ui| self.items_panel(ui));
-                            }
-                            (Mode::Edit, _) => {
-                                ScrollArea::vertical().show(ui, |ui| self.layers_panel(ui));
-                            }
-                            (Mode::Present, 0) => {
-                                ScrollArea::vertical().show(ui, |ui| self.styles_panel(ui));
-                            }
-                            (Mode::Present, 1) => {
-                                ScrollArea::vertical().show(ui, |ui| self.materials_panel(ui));
-                            }
-                            (Mode::Present, _) => {
-                                ScrollArea::vertical().show(ui, |ui| self.render_panel(ui));
-                            }
+                        // The Select group, pinned at the panel's foot in
+                        // every tab, above Operation Inputs, in a strip of
+                        // its own; the tab's own contents fill the space
+                        // above it. The strip's height is measured each
+                        // frame (its buttons wrap with the panel's width).
+                        let full = egui::Rect::from_min_size(
+                            ui.min_rect().min,
+                            egui::vec2(PANEL_WIDTH - 12.0, height),
+                        );
+                        let foot_h = self.pinned_select_h;
+                        let gap = 10.0;
+                        let foot = egui::Rect::from_min_max(
+                            egui::pos2(full.left(), full.bottom() - foot_h),
+                            full.max,
+                        );
+                        let top = egui::Rect::from_min_max(
+                            full.min,
+                            egui::pos2(full.right(), (foot.top() - gap).max(full.top())),
+                        );
+                        let line_y = foot.top() - gap / 2.0;
+                        ui.painter().hline(
+                            full.x_range(),
+                            line_y,
+                            ui.visuals().widgets.noninteractive.bg_stroke,
+                        );
+                        let used = ui
+                            .scope_builder(egui::UiBuilder::new().max_rect(foot), |ui| {
+                                self.pinned_select_group(ui);
+                            })
+                            .response
+                            .rect
+                            .height();
+                        if (used - foot_h).abs() > 0.5 {
+                            self.pinned_select_h = used;
+                            ui.ctx().request_repaint();
                         }
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| {
+                            let clip = ui.clip_rect().intersect(top);
+                            ui.set_clip_rect(clip);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| match (mode, tab) {
+                                (Mode::Edit, 0) => self.panel_contents(ui),
+                                (Mode::Edit, 1) => {
+                                    ScrollArea::vertical().show(ui, |ui| self.items_panel(ui));
+                                }
+                                (Mode::Edit, 2) => {
+                                    ScrollArea::vertical().show(ui, |ui| self.layers_panel(ui));
+                                }
+                                (Mode::Edit, _) => {
+                                    ScrollArea::vertical()
+                                        .show(ui, |ui| self.vertex_groups_panel(ui));
+                                }
+                                (Mode::Present, 0) => {
+                                    ScrollArea::vertical().show(ui, |ui| self.styles_panel(ui));
+                                }
+                                (Mode::Present, 1) => {
+                                    ScrollArea::vertical().show(ui, |ui| self.materials_panel(ui));
+                                }
+                                (Mode::Present, _) => {
+                                    ScrollArea::vertical().show(ui, |ui| self.render_panel(ui));
+                                }
+                            });
+                        });
                     });
                 // The border, inside the panel's edge, open along the tab.
                 let r = shown.response.rect.shrink(0.5);
@@ -3192,6 +3572,26 @@ impl Shell {
     /// double-clicking a group's or component's name renames it (applied
     /// when the field is left); "…" holds the row's commands. Hidden items
     /// stay listed, so they can be selected and shown again.
+    /// The Select group, pinned at the foot of every panel in both modes
+    /// (drawn in its own strip at the panel's bottom edge). Present mode leaves out the select modes, which are Edit
+    /// mode's, and Cut, Copy and Paste, which change geometry.
+    fn pinned_select_group(&mut self, ui: &mut Ui) {
+        let present = self.canvas.mode() == Mode::Present;
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            group_title(ui, "Select");
+            ui.horizontal_wrapped(|ui| {
+                for name in SELECT_ROW
+                    .iter()
+                    .filter(|n| !present || (!SELECT_MODES.contains(n) && !EDIT_ONLY.contains(n)))
+                {
+                    if let Some(slot) = find_slot(name) {
+                        self.tool_button(ui, slot);
+                    }
+                }
+            });
+        });
+    }
+
     fn items_panel(&mut self, ui: &mut Ui) {
         use crate::canvas::OutlinerChange;
         use crate::commands::{Command, ITEMS_PANEL};
@@ -3204,16 +3604,6 @@ impl Shell {
                 ui.label(egui::RichText::new(line).size(12.0));
             }
         }
-        ui.separator();
-        // The Select row, as in the Geometry panel, so selecting needs no
-        // change of tab.
-        ui.horizontal_wrapped(|ui| {
-            for name in SELECT_ROW {
-                if let Some(slot) = find_slot(name) {
-                    self.tool_button(ui, slot);
-                }
-            }
-        });
         ui.separator();
         // Commands as icons; Hide and Unhide show as one, whichever applies
         // (as do Edit Shape and Edit Extrude / Loft / Revolve),
@@ -3323,11 +3713,15 @@ impl Shell {
                 };
                 if renaming.as_ref() == Some(&row.path) {
                     let key = egui::Id::new(("items_name", row.path.clone()));
-                    let mut text = ui
-                        .data_mut(|d| d.get_temp::<String>(key))
-                        .unwrap_or_else(|| row.name.clone());
+                    let typed = ui.data_mut(|d| d.get_temp::<String>(key));
+                    // Focus is taken once, when renaming starts (see
+                    // `vertex_groups_panel`).
+                    let starting = typed.is_none();
+                    let mut text = typed.unwrap_or_else(|| row.name.clone());
                     let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0));
-                    r.request_focus();
+                    if starting {
+                        r.request_focus();
+                    }
                     ui.data_mut(|d| d.insert_temp(key, text.clone()));
                     if r.lost_focus() {
                         ui.data_mut(|d| {
@@ -3512,14 +3906,18 @@ impl Shell {
                             }
                             if renaming == Some(id.raw()) && key.is_some() {
                                 let tkey = egui::Id::new(("layer_name", id.raw()));
-                                let mut text = ui
-                                    .data_mut(|d| d.get_temp::<String>(tkey))
-                                    .unwrap_or_else(|| layer.name.clone());
+                                let typed = ui.data_mut(|d| d.get_temp::<String>(tkey));
+                                // Focus is taken once, when renaming starts
+                                // (see `vertex_groups_panel`).
+                                let starting = typed.is_none();
+                                let mut text = typed.unwrap_or_else(|| layer.name.clone());
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut text)
                                         .desired_width(ui.available_width()),
                                 );
-                                r.request_focus();
+                                if starting {
+                                    r.request_focus();
+                                }
                                 ui.data_mut(|d| d.insert_temp(tkey, text.clone()));
                                 if r.lost_focus() {
                                     ui.data_mut(|d| {
@@ -3662,6 +4060,364 @@ impl Shell {
         }
     }
 
+    /// The Vertex Groups tab (Edit mode), as Blender 4.0.2's vertex group
+    /// panel (`DATA_PT_vertex_groups`): the list in a framed inset box,
+    /// one row per group with its padlock, the active row filled; + − ▾ ▲ ▼
+    /// beside it; the ▸ filter and the resize grip at its foot; Assign,
+    /// Remove, Select, Deselect and Weight below. One active group.
+    fn vertex_groups_panel(&mut self, ui: &mut Ui) {
+        enum Change {
+            Activate(smith_model::VertexGroupId),
+            Rename(smith_model::VertexGroupId, String),
+            Lock(smith_model::VertexGroupId, bool),
+            Add,
+            Delete,
+            Move(bool),
+            Special(VertexGroupSpecial),
+            Assign,
+            Remove,
+            Select,
+            Deselect,
+        }
+        let mut change: Option<Change> = None;
+        let rows = self.canvas.vertex_groups();
+        let active = self.canvas.active_vertex_group();
+        let renaming_key = egui::Id::new("vertex_group_renaming");
+        let renaming: Option<u64> = ui.data_mut(|d| d.get_temp(renaming_key));
+        let selection_fill = egui::Color32::from_rgb(52, 112, 222);
+        let row_h = VG_ROW_HEIGHT;
+        // What the filter shows, in its order (display only).
+        let f = &self.vg_list;
+        let needle = f.filter.trim().to_lowercase();
+        let mut shown: Vec<&(smith_model::VertexGroupId, String, bool)> = rows
+            .iter()
+            .filter(|r| needle.is_empty() || r.1.to_lowercase().contains(&needle) != f.invert)
+            .collect();
+        if f.sort {
+            shown.sort_by(|a, b| a.1.cmp(&b.1));
+        }
+        if f.reverse {
+            shown.reverse();
+        }
+        let base_rows = if active.is_some() { 5.0 } else { 3.0 };
+        let list_rows = (base_rows + self.vg_list.extra_rows).max(1.0);
+        let side = VG_ROW_HEIGHT + 6.0;
+
+        ui.horizontal_top(|ui| {
+            let list_w = (ui.available_width() - side).max(60.0);
+            ui.vertical(|ui| {
+                ui.set_width(list_w);
+                // The window: an inset box, darker than the panel, a thin
+                // outline, rounded corners (Blender's Box style).
+                let panel = ui.visuals().panel_fill;
+                let inset = egui::Color32::from_rgb(
+                    (f32::from(panel.r()) * 0.88) as u8,
+                    (f32::from(panel.g()) * 0.88) as u8,
+                    (f32::from(panel.b()) * 0.88) as u8,
+                );
+                let outline = ui.visuals().widgets.noninteractive.bg_stroke;
+                egui::Frame::new()
+                    .fill(inset)
+                    .stroke(outline)
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.set_width(list_w - 4.0);
+                        ScrollArea::vertical()
+                            .id_salt("vertex_group_list")
+                            .min_scrolled_height(row_h * list_rows)
+                            .max_height(row_h * list_rows)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                // Blender's list: every other row a shade
+                                // lighter (darker on the light theme's white
+                                // box), empty rows filling the box.
+                                let stripe = if ui.visuals().dark_mode {
+                                    egui::Color32::from_white_alpha(28)
+                                } else {
+                                    egui::Color32::from_black_alpha(16)
+                                };
+                                let mut row_index = 0usize;
+                                for (id, name, locked) in shown.iter().map(|r| (r.0, &r.1, r.2)) {
+                                    let is_active = Some(id) == active;
+                                    let (rect, r) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), row_h),
+                                        egui::Sense::click(),
+                                    );
+                                    if is_active {
+                                        ui.painter().rect_filled(rect, 2.0, selection_fill);
+                                    } else if row_index % 2 == 1 {
+                                        ui.painter().rect_filled(rect, 0.0, stripe);
+                                    }
+                                    row_index += 1;
+                                    let text_colour = if is_active {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        ui.visuals().text_color()
+                                    };
+                                    let lock_rect = egui::Rect::from_center_size(
+                                        egui::pos2(rect.right() - 11.0, rect.center().y),
+                                        egui::vec2(16.0, 16.0),
+                                    );
+                                    // The vertex group icon, then the name.
+                                    let icon_rect = egui::Rect::from_center_size(
+                                        egui::pos2(rect.left() + 12.0, rect.center().y),
+                                        egui::vec2(14.0, 14.0),
+                                    );
+                                    vertex_group_icon(ui.painter(), icon_rect, text_colour);
+                                    let name_rect = egui::Rect::from_min_max(
+                                        egui::pos2(icon_rect.right() + 5.0, rect.top()),
+                                        egui::pos2(lock_rect.left() - 4.0, rect.bottom()),
+                                    );
+                                    if renaming == Some(id.raw()) {
+                                        let tkey = egui::Id::new(("vertex_group_name", id.raw()));
+                                        let typed = ui.data_mut(|d| d.get_temp::<String>(tkey));
+                                        // Focus is taken once, when renaming
+                                        // starts: taken each frame, it would
+                                        // cancel the loss of focus Enter
+                                        // brings, and the name would never
+                                        // apply.
+                                        let starting = typed.is_none();
+                                        let mut text = typed.unwrap_or_else(|| name.clone());
+                                        // Esc, taken at the frame's start
+                                        // (`Shell::ui`), cancels the rename.
+                                        let ekey = egui::Id::new(("vertex_group_esc", id.raw()));
+                                        let edit = ui
+                                            .put(name_rect, egui::TextEdit::singleline(&mut text));
+                                        if starting {
+                                            edit.request_focus();
+                                        }
+                                        ui.data_mut(|d| d.insert_temp(tkey, text.clone()));
+                                        if edit.lost_focus() {
+                                            let escaped = ui.data_mut(|d| {
+                                                let e = d.get_temp::<bool>(ekey).unwrap_or(false);
+                                                d.remove::<bool>(ekey);
+                                                d.remove::<String>(tkey);
+                                                d.remove::<u64>(renaming_key);
+                                                e
+                                            });
+                                            if !escaped && text.trim() != name {
+                                                change = Some(Change::Rename(id, text));
+                                            }
+                                        }
+                                    } else {
+                                        ui.painter().with_clip_rect(name_rect).text(
+                                            name_rect.left_center(),
+                                            egui::Align2::LEFT_CENTER,
+                                            name,
+                                            egui::FontId::proportional(13.0),
+                                            text_colour,
+                                        );
+                                        if r.double_clicked() {
+                                            ui.data_mut(|d| d.insert_temp(renaming_key, id.raw()));
+                                        } else if r.clicked() {
+                                            change = Some(Change::Activate(id));
+                                        }
+                                    }
+                                    let lr = ui
+                                        .interact(
+                                            lock_rect,
+                                            egui::Id::new(("vertex_group_lock", id.raw())),
+                                            egui::Sense::click(),
+                                        )
+                                        .on_hover_text(
+                                            "Maintain the Relative Weights for the Group",
+                                        );
+                                    padlock_icon(
+                                        ui.painter(),
+                                        lock_rect,
+                                        locked,
+                                        if is_active {
+                                            egui::Color32::WHITE
+                                        } else if locked {
+                                            egui::Color32::from_gray(35)
+                                        } else {
+                                            egui::Color32::from_gray(150)
+                                        },
+                                    );
+                                    if lr.clicked() {
+                                        change = Some(Change::Lock(id, !locked));
+                                    }
+                                }
+                                // Empty rows down to the box's foot.
+                                while (row_index as f32) < list_rows.floor() {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    if row_index % 2 == 1 {
+                                        ui.painter().rect_filled(rect, 0.0, stripe);
+                                    }
+                                    row_index += 1;
+                                }
+                            });
+                    });
+                // The list's foot: the ▸ filter triangle and the grip.
+                ui.horizontal(|ui| {
+                    let open = self.vg_list.filter_open;
+                    if vg_icon_button(
+                        ui,
+                        if open {
+                            VgIcon::FilterOpen
+                        } else {
+                            VgIcon::FilterClosed
+                        },
+                        "Show Filtering Options",
+                        true,
+                    ) {
+                        self.vg_list.filter_open = !open;
+                    }
+                    let (grip_rect, grip) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 10.0),
+                        egui::Sense::drag(),
+                    );
+                    let dots = ui.visuals().text_color().gamma_multiply(0.5);
+                    for k in -2..=2 {
+                        ui.painter().circle_filled(
+                            egui::pos2(grip_rect.center().x + 4.0 * k as f32, grip_rect.center().y),
+                            1.1,
+                            dots,
+                        );
+                    }
+                    let grip = grip.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+                    if grip.dragged() {
+                        let dy = grip.drag_delta().y / row_h;
+                        self.vg_list.extra_rows = (self.vg_list.extra_rows + dy).clamp(-4.0, 40.0);
+                    }
+                });
+                if self.vg_list.filter_open {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.vg_list.filter)
+                                .hint_text("Filter by Name")
+                                .desired_width(ui.available_width() - 4.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.toggle_value(&mut self.vg_list.invert, "Invert")
+                            .on_hover_text("Invert Filtering");
+                        ui.toggle_value(&mut self.vg_list.sort, "A–Z")
+                            .on_hover_text("Sort Items by Their Name");
+                        ui.toggle_value(&mut self.vg_list.reverse, "Reverse")
+                            .on_hover_text("Reverse the Order of Shown Items");
+                    });
+                }
+            });
+            // Beside the list, top to bottom: + − ▾ ▲ ▼.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if vg_icon_button(
+                    ui,
+                    VgIcon::Plus,
+                    "Add a New Vertex Group to the Active Object",
+                    true,
+                ) {
+                    change = Some(Change::Add);
+                }
+                if vg_icon_button(
+                    ui,
+                    VgIcon::Minus,
+                    "Delete the Active Vertex Group",
+                    active.is_some(),
+                ) {
+                    change = Some(Change::Delete);
+                }
+                ui.add_space(6.0);
+                let menu = vg_icon_menu(ui, "Vertex Group Specials");
+                Popup::menu(&menu).show(|ui| {
+                    if let Some(item) = vertex_group_specials(ui, active.is_some()) {
+                        change = Some(Change::Special(item));
+                    }
+                });
+                if active.is_some() {
+                    ui.add_space(6.0);
+                    if vg_icon_button(
+                        ui,
+                        VgIcon::Up,
+                        "Move the Active Vertex Group Up in the List",
+                        true,
+                    ) {
+                        change = Some(Change::Move(true));
+                    }
+                    if vg_icon_button(
+                        ui,
+                        VgIcon::Down,
+                        "Move the Active Vertex Group Down in the List",
+                        true,
+                    ) {
+                        change = Some(Change::Move(false));
+                    }
+                }
+            });
+        });
+        // Below the list, while groups exist.
+        if !rows.is_empty() {
+            ui.add_space(4.0);
+            let any = active.is_some();
+            // Two joined pairs, each half the panel (Blender's aligned rows).
+            let gap = 6.0;
+            let half = (ui.available_width() - gap) / 2.0;
+            let button_w = half / 2.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // Tight padding, so the four fit the panel's width.
+                ui.spacing_mut().button_padding.x = 1.0;
+                let wide =
+                    |label: &'static str| Button::new(label).min_size(egui::vec2(button_w, 0.0));
+                if ui
+                    .add_enabled(any, wide("Assign"))
+                    .on_hover_text("Assign the Selected Vertices to the Active Vertex Group")
+                    .clicked()
+                {
+                    change = Some(Change::Assign);
+                }
+                if ui
+                    .add_enabled(any, wide("Remove"))
+                    .on_hover_text("Remove the Selected Vertices From the Active Vertex Group")
+                    .clicked()
+                {
+                    change = Some(Change::Remove);
+                }
+                ui.add_space(gap);
+                if ui
+                    .add_enabled(any, wide("Select"))
+                    .on_hover_text("Select All the Vertices Assigned to the Active Vertex Group")
+                    .clicked()
+                {
+                    change = Some(Change::Select);
+                }
+                if ui
+                    .add_enabled(any, wide("Deselect"))
+                    .on_hover_text(
+                        "Deselect All Selected Vertices Assigned to the Active Vertex Group",
+                    )
+                    .clicked()
+                {
+                    change = Some(Change::Deselect);
+                }
+            });
+            ui.add_space(2.0);
+            if let Some(w) = weight_slider(ui, self.canvas.vertex_group_weight()) {
+                self.canvas.set_vertex_group_weight(w);
+            }
+        }
+        match change {
+            Some(Change::Activate(id)) => self.canvas.set_active_vertex_group(id),
+            Some(Change::Rename(id, name)) => self.canvas.rename_vertex_group(id, &name),
+            Some(Change::Lock(id, on)) => self.canvas.set_vertex_group_locked(id, on),
+            Some(Change::Add) => self.canvas.add_vertex_group(),
+            Some(Change::Delete) => self.canvas.remove_vertex_group(),
+            Some(Change::Move(up)) => self.canvas.move_vertex_group(up),
+            Some(Change::Special(item)) => self.canvas.vertex_group_special(item),
+            Some(Change::Assign) => self.canvas.assign_vertex_group(),
+            Some(Change::Remove) => self.canvas.remove_from_vertex_group(),
+            Some(Change::Select) => self.canvas.select_vertex_group(),
+            Some(Change::Deselect) => self.canvas.deselect_vertex_group(),
+            None => {}
+        }
+    }
+
     /// Present-mode Look settings. Changes apply immediately and
     /// never alter the geometry.
     /// The Render tab: Save Render, then the saved renders in order. Each
@@ -3687,13 +4443,21 @@ impl Shell {
         for (id, name) in scenes {
             ui.horizontal(|ui| {
                 if self.renaming_scene.as_ref().is_some_and(|(r, _)| *r == id) {
+                    // Focus is taken once, when renaming starts (see
+                    // `vertex_groups_panel`).
+                    let started = egui::Id::new(("render_renaming", id.raw()));
+                    let starting = !ui.data_mut(|d| d.get_temp::<bool>(started).unwrap_or(false));
                     let mut done = false;
                     if let Some((_, text)) = self.renaming_scene.as_mut() {
                         let edit = ui.text_edit_singleline(text);
-                        edit.request_focus();
+                        if starting {
+                            edit.request_focus();
+                            ui.data_mut(|d| d.insert_temp(started, true));
+                        }
                         done = edit.lost_focus();
                     }
                     if done && let Some((_, text)) = self.renaming_scene.take() {
+                        ui.data_mut(|d| d.remove::<bool>(started));
                         self.canvas.rename_scene(id, &text);
                     }
                     return;
@@ -3702,6 +4466,7 @@ impl Shell {
                     .selectable_label(false, &name)
                     .on_hover_text("Click: show · Double-click: rename");
                 if row.double_clicked() {
+                    ui.data_mut(|d| d.remove::<bool>(egui::Id::new(("render_renaming", id.raw()))));
                     self.renaming_scene = Some((id, name.clone()));
                 } else if row.clicked() {
                     self.canvas.show_scene(id);
@@ -3806,19 +4571,8 @@ impl Shell {
     /// only. The display style is on the top bar; the smoothing angle
     /// belongs to the model and is set with Mark Edges.
     fn styles_panel(&mut self, ui: &mut Ui) {
-        // The Select row, as in Edit mode (without its modes, which are
-        // Edit mode's, nor Cut, Copy and Paste, which change geometry), then
-        // the look tools, as icons.
-        ui.horizontal_wrapped(|ui| {
-            for name in SELECT_ROW
-                .iter()
-                .filter(|n| !SELECT_MODES.contains(n) && !EDIT_ONLY.contains(n))
-            {
-                if let Some(slot) = find_slot(name) {
-                    self.tool_button(ui, slot);
-                }
-            }
-        });
+        // The look tools, as icons (the Select group is pinned at the
+        // panel's foot).
         ui.horizontal_wrapped(|ui| {
             for name in ["Paint", "Mark Edges", "Line Style"] {
                 if let Some(slot) = find_slot(name) {
@@ -4003,6 +4757,15 @@ impl Shell {
     /// clipboard: the toolkit only reports Ctrl+V when the system clipboard
     /// holds text, so this keeps Paste working.
     fn run(&mut self, ctx: &egui::Context, action: Action) {
+        // The Select group's Vertex Groups button opens that tab.
+        if action == Action::VertexGroupsTab {
+            if self.canvas.mode() == Mode::Edit {
+                self.settings.sidebar_tab = VERTEX_GROUPS_TAB;
+                self.settings.sidebar_open = true;
+                self.settings.save(&self.paths.config);
+            }
+            return;
+        }
         self.canvas.apply(action);
         if matches!(action, Action::Copy | Action::Cut) {
             ctx.copy_text(format!("{APP_NAME} selection"));
@@ -4215,6 +4978,12 @@ impl Shell {
             }
             WorkTool::Select | WorkTool::Paint | WorkTool::MarkEdges | WorkTool::LineStyle => {}
         }
+        if self.canvas.tool() == WorkTool::Select
+            && self.canvas.nav_tool() == NavTool::None
+            && let Some(hint) = self.canvas.vertex_group_hint()
+        {
+            return hint.to_owned();
+        }
         match self.canvas.nav_tool() {
             NavTool::Orbit => "Orbit: drag with the left button. Esc to stop.".to_owned(),
             NavTool::Pan => "Pan: drag with the left button. Esc to stop.".to_owned(),
@@ -4226,7 +4995,9 @@ impl Shell {
                 } else {
                     format!("{n} selected · ")
                 };
-                format!("{sel}Click or drag to select · Middle drag: orbit · Wheel: zoom to cursor")
+                format!(
+                    "{sel}Click or drag to select · Middle drag: orbit · Middle + right drag: pan · Wheel: zoom to cursor"
+                )
             }
         }
     }
@@ -4324,6 +5095,9 @@ fn tip_arc(c: egui::Pos2, r: f32, right: bool, top: bool) -> Vec<egui::Pos2> {
 /// A layer's eye, drawn in code: dark when shown, grey when hidden. Returns
 /// whether it was clicked. With `locked`, it cannot be clicked (the active
 /// layer is always shown).
+/// The Vertex Groups tab's place among Edit mode's tabs.
+const VERTEX_GROUPS_TAB: u8 = 3;
+
 /// Width of a Layers row's grip.
 const GRIP_WIDTH: f32 = 10.0;
 
@@ -4410,6 +5184,314 @@ fn padlock(ui: &mut Ui, locked: bool, fixed: bool) -> bool {
         "Unlocked · click to lock"
     });
     !fixed && response.clicked()
+}
+
+/// The height of a vertex group row, and of the buttons beside the list
+/// (Blender's UI unit, 20 px at scale 1).
+const VG_ROW_HEIGHT: f32 = 20.0;
+
+/// The Vertex Groups list's view: the filter (display only) and how far
+/// the grip has stretched it.
+#[derive(Debug, Clone, Default)]
+struct VgListUi {
+    filter_open: bool,
+    filter: String,
+    invert: bool,
+    sort: bool,
+    reverse: bool,
+    /// Rows added (or taken, below 0) by the grip.
+    extra_rows: f32,
+}
+
+/// The icons of the buttons beside the vertex group list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VgIcon {
+    Plus,
+    Minus,
+    Specials,
+    Up,
+    Down,
+    FilterClosed,
+    FilterOpen,
+}
+
+/// Draws `icon` in `rect` in `colour`.
+fn paint_vg_icon(painter: &egui::Painter, rect: egui::Rect, icon: VgIcon, colour: egui::Color32) {
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.6, colour);
+    let tri = |pts: [egui::Pos2; 3]| {
+        egui::Shape::convex_polygon(pts.to_vec(), colour, egui::Stroke::NONE)
+    };
+    match icon {
+        VgIcon::Plus => {
+            painter.line_segment([c - egui::vec2(5.0, 0.0), c + egui::vec2(5.0, 0.0)], stroke);
+            painter.line_segment([c - egui::vec2(0.0, 5.0), c + egui::vec2(0.0, 5.0)], stroke);
+        }
+        VgIcon::Minus => {
+            painter.line_segment([c - egui::vec2(5.0, 0.0), c + egui::vec2(5.0, 0.0)], stroke);
+        }
+        VgIcon::Specials | VgIcon::Down | VgIcon::FilterOpen => {
+            let (w, h) = if icon == VgIcon::FilterOpen {
+                (3.5, 3.0)
+            } else {
+                (4.5, 4.0)
+            };
+            painter.add(tri([
+                egui::pos2(c.x - w, c.y - h / 2.0),
+                egui::pos2(c.x + w, c.y - h / 2.0),
+                egui::pos2(c.x, c.y + h / 2.0),
+            ]));
+        }
+        VgIcon::Up => {
+            painter.add(tri([
+                egui::pos2(c.x - 4.5, c.y + 2.0),
+                egui::pos2(c.x + 4.5, c.y + 2.0),
+                egui::pos2(c.x, c.y - 2.0),
+            ]));
+        }
+        VgIcon::FilterClosed => {
+            painter.add(tri([
+                egui::pos2(c.x - 1.5, c.y - 3.5),
+                egui::pos2(c.x - 1.5, c.y + 3.5),
+                egui::pos2(c.x + 2.0, c.y),
+            ]));
+        }
+    }
+}
+
+/// A framed icon button the height of a list row. Returns whether it was
+/// clicked.
+fn vg_icon_button(ui: &mut Ui, icon: VgIcon, tooltip: &str, enabled: bool) -> bool {
+    let size = egui::vec2(VG_ROW_HEIGHT, VG_ROW_HEIGHT);
+    let frameless = matches!(icon, VgIcon::FilterClosed | VgIcon::FilterOpen);
+    let r = ui
+        .add_enabled(enabled, Button::new("").min_size(size).frame(!frameless))
+        .on_hover_text(tooltip);
+    let colour = if enabled {
+        ui.visuals().widgets.inactive.fg_stroke.color
+    } else {
+        ui.visuals()
+            .widgets
+            .noninteractive
+            .fg_stroke
+            .color
+            .gamma_multiply(0.5)
+    };
+    paint_vg_icon(ui.painter(), r.rect, icon, colour);
+    r.clicked()
+}
+
+/// The ▾ button: its response, for the specials menu to open from.
+fn vg_icon_menu(ui: &mut Ui, tooltip: &str) -> egui::Response {
+    let r = ui
+        .add(Button::new("").min_size(egui::vec2(VG_ROW_HEIGHT, VG_ROW_HEIGHT)))
+        .on_hover_text(tooltip);
+    let colour = ui.visuals().widgets.inactive.fg_stroke.color;
+    paint_vg_icon(ui.painter(), r.rect, VgIcon::Specials, colour);
+    r
+}
+
+/// The specials menu's items in Blender 4.0.2's order, with its
+/// separators (Copy Vertex Groups to Selected left out: it does not apply
+/// here). Returns the one clicked.
+fn vertex_group_specials(ui: &mut Ui, active: bool) -> Option<VertexGroupSpecial> {
+    use VertexGroupSpecial as S;
+    let mut picked = None;
+    let mut item = |ui: &mut Ui, label: &str, tip: &str, enabled: bool, s: S| {
+        if ui
+            .add_enabled(enabled, Button::new(label))
+            .on_hover_text(tip)
+            .clicked()
+        {
+            picked = Some(s);
+            ui.close();
+        }
+    };
+    item(
+        ui,
+        "Sort by Name",
+        "Sort Vertex Groups by Name",
+        true,
+        S::SortByName,
+    );
+    ui.separator();
+    item(
+        ui,
+        "Copy Vertex Group",
+        "Make a Copy of the Active Vertex Group",
+        active,
+        S::Copy,
+    );
+    ui.separator();
+    item(
+        ui,
+        "Mirror Vertex Group",
+        "Mirror Vertex Group Weights Across X",
+        active,
+        S::Mirror,
+    );
+    ui.add_enabled(false, Button::new("Mirror Vertex Group (Topology)"))
+        .on_disabled_hover_text("Not Available Yet");
+    ui.separator();
+    item(
+        ui,
+        "Remove from All Groups",
+        "Remove the Selected Vertices From All Vertex Groups",
+        true,
+        S::RemoveFromAll,
+    );
+    item(
+        ui,
+        "Clear Active Group",
+        "Remove All Vertices From the Active Vertex Group",
+        active,
+        S::ClearActive,
+    );
+    item(
+        ui,
+        "Delete All Unlocked Groups",
+        "Delete All Unlocked Vertex Groups",
+        true,
+        S::DeleteUnlocked,
+    );
+    item(
+        ui,
+        "Delete All Groups",
+        "Delete All Vertex Groups",
+        true,
+        S::DeleteAll,
+    );
+    ui.separator();
+    item(ui, "Lock All", "Lock All Vertex Groups", true, S::LockAll);
+    item(
+        ui,
+        "Unlock All",
+        "Unlock All Vertex Groups",
+        true,
+        S::UnlockAll,
+    );
+    item(
+        ui,
+        "Lock Invert All",
+        "Invert the Lock of All Vertex Groups",
+        true,
+        S::LockInvert,
+    );
+    picked
+}
+
+/// Blender's vertex group icon in `rect`: a small triangle of edges with a
+/// point at each corner.
+fn vertex_group_icon(painter: &egui::Painter, rect: egui::Rect, colour: egui::Color32) {
+    let r = rect.shrink(2.0);
+    let a = egui::pos2(r.left(), r.bottom());
+    let b = egui::pos2(r.right(), r.bottom());
+    let c = egui::pos2(r.center().x, r.top());
+    let stroke = egui::Stroke::new(1.0, colour.gamma_multiply(0.7));
+    painter.line_segment([a, b], stroke);
+    painter.line_segment([b, c], stroke);
+    painter.line_segment([c, a], stroke);
+    for p in [a, b, c] {
+        painter.rect_filled(
+            egui::Rect::from_center_size(p, egui::vec2(3.0, 3.0)),
+            0.0,
+            colour,
+        );
+    }
+}
+
+/// Blender's Weight slider: the full width, "Weight" at the left and the
+/// value at the right, filled to the weight. A drag sets the weight by
+/// where the pointer is; a double-click types it (Enter applies, Esc
+/// cancels). Returns a new weight when one is set.
+fn weight_slider(ui: &mut Ui, weight: f32) -> Option<f32> {
+    let typing_key = egui::Id::new("vertex_group_weight_typing");
+    let size = egui::vec2(ui.available_width(), VG_ROW_HEIGHT);
+    let typing: Option<String> = ui.data_mut(|d| d.get_temp(typing_key));
+    if let Some(mut text) = typing {
+        let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let edit = ui.add_sized(size, egui::TextEdit::singleline(&mut text));
+        edit.request_focus();
+        if edit.lost_focus() || escaped {
+            ui.data_mut(|d| d.remove::<String>(typing_key));
+            if !escaped
+                && let Ok(w) = text.trim().replace(',', ".").parse::<f32>()
+                && w.is_finite()
+            {
+                return Some(w.clamp(0.0, 1.0));
+            }
+        } else {
+            ui.data_mut(|d| d.insert_temp(typing_key, text));
+        }
+        return None;
+    }
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let response = response.on_hover_text("Weight to Assign in Vertex Groups");
+    let visuals = ui.style().interact(&response);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, visuals.bg_fill);
+    let filled = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(
+            rect.left() + rect.width() * weight.clamp(0.0, 1.0),
+            rect.bottom(),
+        ),
+    );
+    painter.rect_filled(
+        filled,
+        4.0,
+        egui::Color32::from_rgb(52, 112, 222).gamma_multiply(0.55),
+    );
+    painter.rect_stroke(rect, 4.0, visuals.bg_stroke, egui::StrokeKind::Inside);
+    let text = ui.visuals().text_color();
+    painter.text(
+        rect.left_center() + egui::vec2(8.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "Weight",
+        egui::FontId::proportional(13.0),
+        text,
+    );
+    painter.text(
+        rect.right_center() - egui::vec2(8.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        format!("{weight:.3}"),
+        egui::FontId::proportional(13.0),
+        text,
+    );
+    if response.double_clicked() {
+        ui.data_mut(|d| d.insert_temp(typing_key, format!("{weight:.3}")));
+        return None;
+    }
+    if (response.dragged() || response.clicked())
+        && let Some(p) = response.interact_pointer_pos()
+    {
+        let w = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        // Steps of 0.001, as the value shows.
+        return Some((w * 1000.0).round() / 1000.0);
+    }
+    None
+}
+
+/// A padlock drawn in `rect`: shut when `locked`, the shackle lifted when
+/// not.
+fn padlock_icon(painter: &egui::Painter, rect: egui::Rect, locked: bool, colour: egui::Color32) {
+    let c = rect.center();
+    let body = egui::Rect::from_center_size(egui::pos2(c.x, c.y + 2.5), egui::vec2(9.0, 6.5));
+    painter.rect_filled(body, 1.0, colour);
+    let lift = if locked { 0.0 } else { 2.5 };
+    let shackle: Vec<egui::Pos2> = (0..=12)
+        .map(|i| {
+            let a = std::f32::consts::PI * i as f32 / 12.0;
+            egui::pos2(c.x - 3.0 * a.cos(), body.top() - lift - 3.5 * a.sin())
+        })
+        .collect();
+    let stroke = egui::Stroke::new(1.5, colour);
+    painter.add(egui::Shape::line(shackle, stroke));
+    let foot = |x: f32| [egui::pos2(x, body.top() - lift), egui::pos2(x, body.top())];
+    painter.line_segment(foot(c.x + 3.0), stroke);
+    if locked {
+        painter.line_segment(foot(c.x - 3.0), stroke);
+    }
 }
 
 /// A disabled menu item for a command not built yet.
@@ -4525,7 +5607,18 @@ fn captured_chord(i: &egui::InputState) -> Option<Option<Chord>> {
 /// The action behind a panel button, if that button is live.
 fn panel_action(name: &str) -> Option<Action> {
     match name {
-        "Select" => Some(Action::SelectTool),
+        "Tweak" => Some(Action::SelectTool),
+        "Select Box" => Some(Action::SelectBox),
+        "Select Lasso" => Some(Action::SelectLasso),
+        "Select Circle" => Some(Action::SelectCircle),
+        "Hide" => Some(Action::Hide),
+        "Show" => Some(Action::Unhide),
+        "Vertex Groups" => Some(Action::VertexGroupsTab),
+        "Invert" => Some(Action::InvertSelection),
+        "Grow" => Some(Action::GrowSelection),
+        "Shrink" => Some(Action::ShrinkSelection),
+        "Loop Select" => Some(Action::LoopSelect),
+        "Ring Select" => Some(Action::RingSelect),
         "Paint" => Some(Action::PaintTool),
         "Mark Edges" => Some(Action::MarkEdgesTool),
         "Line Style" => Some(Action::LineStyleTool),
@@ -4585,13 +5678,14 @@ fn panel_action(name: &str) -> Option<Action> {
         "Bisector" => Some(Action::BisectorTool),
         "Extend to Face" => Some(Action::ExtendFaceTool),
         "Bridge" => Some(Action::BridgeTool),
+        "Drain Hole" => Some(Action::DrainHoleTool),
         "Loft along Path" => Some(Action::LoftTool),
         "Skinning" => Some(Action::SkinTool),
         "Loft" => Some(Action::LoftSplineTool),
         "Copy Along Path" => Some(Action::CopyAlongPathTool),
         "Shapes" => Some(Action::ShapesTool),
         "Select Connected" => Some(Action::SelectConnected),
-        "Select by Type" => Some(Action::SelectByType),
+        "Select by Condition" => Some(Action::SelectByType),
         "Select Vertices" => Some(Action::SelectVertices),
         "Select Edges" => Some(Action::SelectEdges),
         "Select Faces" => Some(Action::SelectFaces),
@@ -4688,6 +5782,7 @@ fn draw_kind(action: Action) -> Option<DrawKind> {
         Action::BisectorTool => DrawKind::Bisector,
         Action::ExtendFaceTool => DrawKind::ExtendToFace,
         Action::BridgeTool => DrawKind::Bridge,
+        Action::DrainHoleTool => DrawKind::DrainHole,
         Action::LoftTool => DrawKind::Loft,
         Action::SkinTool => DrawKind::Skin,
         Action::LoftSplineTool => DrawKind::LoftSpline,
@@ -4700,6 +5795,258 @@ fn draw_kind(action: Action) -> Option<DrawKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell with no window, its settings in a folder of its own.
+    fn headless(tag: &str) -> Shell {
+        let base =
+            std::env::temp_dir().join(format!("sketchsmith-shell-{tag}-{}", std::process::id()));
+        let paths = AppPaths {
+            config: base.join("config"),
+            data: base.join("data"),
+            state: base.join("state"),
+        };
+        for d in [&paths.config, &paths.data, &paths.state] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        Shell::new(paths, None, None, std::sync::Arc::new(|| {}), None)
+    }
+
+    /// One frame of `shell` at time `t`, with `events`, as the app runs it.
+    fn frame(ctx: &egui::Context, shell: &mut Shell, t: f64, events: Vec<egui::Event>) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            time: Some(t),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let typing = ctx.egui_wants_keyboard_input();
+        shell.intercept_keys(&mut raw, typing);
+        let mut out = ctx.run_ui(raw, |ui| shell.ui(ui));
+        out.textures_delta.clear();
+    }
+
+    /// Opens `shell`'s panels, starts a rename with `start`, types
+    /// `typed` over what is there and presses Enter, frame by frame as the
+    /// app runs.
+    fn rename_by_typing(
+        shell: &mut Shell,
+        start: impl FnOnce(&egui::Context, &mut Shell),
+        typed: &str,
+    ) {
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        for _ in 0..4 {
+            t += 0.5;
+            frame(&ctx, shell, t, Vec::new());
+        }
+        start(&ctx, shell);
+        for _ in 0..2 {
+            t += 0.1;
+            frame(&ctx, shell, t, Vec::new());
+        }
+        assert!(
+            ctx.egui_wants_keyboard_input(),
+            "the name field has the keys"
+        );
+        let key = |key, pressed, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        t += 0.1;
+        frame(
+            &ctx,
+            shell,
+            t,
+            vec![
+                key(egui::Key::A, true, egui::Modifiers::COMMAND),
+                key(egui::Key::A, false, egui::Modifiers::COMMAND),
+            ],
+        );
+        for ch in typed.chars() {
+            t += 0.05;
+            frame(&ctx, shell, t, vec![egui::Event::Text(ch.to_string())]);
+        }
+        t += 0.1;
+        frame(
+            &ctx,
+            shell,
+            t,
+            vec![
+                key(egui::Key::Enter, true, egui::Modifiers::NONE),
+                key(egui::Key::Enter, false, egui::Modifiers::NONE),
+            ],
+        );
+        for _ in 0..2 {
+            t += 0.1;
+            frame(&ctx, shell, t, Vec::new());
+        }
+        assert!(!ctx.egui_wants_keyboard_input(), "Enter ends the rename");
+    }
+
+    #[test]
+    fn every_tab_draws_with_the_select_group_at_its_foot() {
+        let mut shell = headless("tabs");
+        shell.settings.sidebar_open = true;
+        shell.canvas.add_vertex_group();
+        shell.canvas.set_show_weights(true);
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        for mode in [Mode::Edit, Mode::Present] {
+            shell.canvas.set_mode(mode);
+            for tab in 0..shell.tabs().len() as u8 {
+                shell.set_tab(tab);
+                for _ in 0..3 {
+                    t += 0.5;
+                    frame(&ctx, &mut shell, t, Vec::new());
+                }
+            }
+        }
+        // The Vertex Groups tab's hint is on the bottom line while it is open.
+        shell.canvas.set_mode(Mode::Edit);
+        shell.set_tab(VERTEX_GROUPS_TAB);
+        t += 0.5;
+        frame(&ctx, &mut shell, t, Vec::new());
+        assert_eq!(shell.status_text(), "Select Points, Then Assign");
+    }
+
+    #[test]
+    fn a_vertex_group_renames_as_typed() {
+        let mut shell = headless("vg-rename");
+        shell.settings.sidebar_open = true;
+        shell.settings.sidebar_tab = VERTEX_GROUPS_TAB;
+        shell.canvas.add_vertex_group();
+        let g = shell.canvas.active_vertex_group().expect("made");
+        rename_by_typing(
+            &mut shell,
+            |ctx, _| {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("vertex_group_renaming"), g.raw()));
+            },
+            "Valve Seat",
+        );
+        let names: Vec<String> = shell
+            .canvas
+            .vertex_groups()
+            .into_iter()
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(names, ["Valve Seat"]);
+    }
+
+    #[test]
+    fn esc_cancels_a_vertex_group_rename() {
+        let mut shell = headless("vg-esc");
+        shell.settings.sidebar_open = true;
+        shell.settings.sidebar_tab = VERTEX_GROUPS_TAB;
+        shell.canvas.add_vertex_group();
+        let g = shell.canvas.active_vertex_group().expect("made");
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        for _ in 0..4 {
+            t += 0.5;
+            frame(&ctx, &mut shell, t, Vec::new());
+        }
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("vertex_group_renaming"), g.raw()));
+        for _ in 0..2 {
+            t += 0.1;
+            frame(&ctx, &mut shell, t, Vec::new());
+        }
+        for ch in "Rim".chars() {
+            t += 0.05;
+            frame(&ctx, &mut shell, t, vec![egui::Event::Text(ch.to_string())]);
+        }
+        let esc = |pressed| egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        t += 0.1;
+        frame(&ctx, &mut shell, t, vec![esc(true), esc(false)]);
+        for _ in 0..2 {
+            t += 0.1;
+            frame(&ctx, &mut shell, t, Vec::new());
+        }
+        assert!(!ctx.egui_wants_keyboard_input());
+        let names: Vec<String> = shell
+            .canvas
+            .vertex_groups()
+            .into_iter()
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(names, ["Group"]);
+    }
+
+    #[test]
+    fn a_layer_renames_as_typed() {
+        let mut shell = headless("layer-rename");
+        shell.settings.sidebar_open = true;
+        shell.settings.sidebar_tab = 2;
+        shell.canvas.add_layer();
+        let id = shell.canvas.document().active_layer().expect("made");
+        rename_by_typing(
+            &mut shell,
+            |ctx, _| {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("layer_renaming"), id.raw()));
+            },
+            "Hardware",
+        );
+        let name = shell.canvas.document().layer(id).map(|l| l.name.clone());
+        assert_eq!(name.as_deref(), Some("Hardware"));
+    }
+
+    #[test]
+    fn a_group_renames_as_typed_in_the_items_panel() {
+        let mut shell = headless("items-rename");
+        shell.settings.sidebar_open = true;
+        shell.settings.sidebar_tab = 1;
+        let mut doc = Document::new();
+        let inst = doc
+            .transaction("setup", |d| {
+                let def = d.create_definition("Bracket", smith_model::DefinitionKind::Group);
+                d.add_instance(None, def, smith_geom::DMat4::IDENTITY, "")
+            })
+            .unwrap();
+        shell.canvas.set_document(doc);
+        rename_by_typing(
+            &mut shell,
+            |ctx, _| {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("items_renaming"), vec![inst]));
+            },
+            "Left Bracket",
+        );
+        let name = shell
+            .canvas
+            .document()
+            .root()
+            .instance(inst)
+            .map(|i| i.name.clone());
+        assert_eq!(name.as_deref(), Some("Left Bracket"));
+    }
+
+    #[test]
+    fn a_render_renames_as_typed() {
+        let mut shell = headless("render-rename");
+        shell.canvas.set_mode(Mode::Present);
+        shell.settings.sidebar_open = true;
+        shell.settings.present_tab = 2;
+        shell.canvas.add_scene();
+        let (id, old) = shell.canvas.scene_list().into_iter().next().expect("saved");
+        rename_by_typing(
+            &mut shell,
+            |_, shell| shell.renaming_scene = Some((id, old)),
+            "Front Detail",
+        );
+        let names: Vec<String> = shell.canvas.scene_list().into_iter().map(|r| r.1).collect();
+        assert_eq!(names, ["Front Detail"]);
+    }
 
     #[test]
     fn the_items_select_row_matches_the_select_group() {
@@ -4768,8 +6115,74 @@ mod tests {
     }
 
     #[test]
-    fn select_by_type_has_an_action() {
-        assert_eq!(panel_action("Select by Type"), Some(Action::SelectByType));
+    fn select_by_condition_has_an_action() {
+        assert_eq!(
+            panel_action("Select by Condition"),
+            Some(Action::SelectByType)
+        );
+    }
+
+    #[test]
+    fn the_select_group_follows_the_standard() {
+        // The suite's order, Cut, Copy and Paste after Select None.
+        assert_eq!(SELECT_ROW[0], "Tweak");
+        assert_eq!(
+            &SELECT_ROW[4..7],
+            ["Select Box", "Select Lasso", "Select Circle"]
+        );
+        assert_eq!(&SELECT_ROW[9..12], ["Cut", "Copy", "Paste"]);
+        assert_eq!(SELECT_ROW[SELECT_ROW.len() - 1], "Redo");
+        // Every button has an icon.
+        assert!(
+            SELECT_ROW.iter().all(|n| icons::NAMES.contains(n)),
+            "an icon each"
+        );
+        // Every button runs its action.
+        for (name, action) in [
+            ("Tweak", Action::SelectTool),
+            ("Select Box", Action::SelectBox),
+            ("Select Lasso", Action::SelectLasso),
+            ("Select Circle", Action::SelectCircle),
+            ("Hide", Action::Hide),
+            ("Show", Action::Unhide),
+            ("Vertex Groups", Action::VertexGroupsTab),
+        ] {
+            assert_eq!(panel_action(name), Some(action), "{name}");
+        }
+        for (name, action) in [
+            ("Invert", Action::InvertSelection),
+            ("Grow", Action::GrowSelection),
+            ("Shrink", Action::ShrinkSelection),
+            ("Loop Select", Action::LoopSelect),
+            ("Ring Select", Action::RingSelect),
+        ] {
+            assert_eq!(panel_action(name), Some(action), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_saved_layout_takes_the_renamed_tools() {
+        use crate::panel_layout::{GroupLayout, PanelLayout};
+        let mut layout = PanelLayout {
+            groups: vec![GroupLayout {
+                title: "Select".into(),
+                tools: vec!["Select".into(), "Select by Type".into()],
+                floating: None,
+            }],
+            hidden: Vec::new(),
+        };
+        let names: Vec<(&str, Vec<&str>)> = EDIT_GROUPS
+            .iter()
+            .map(|g| (g.title, g.tools.iter().map(|t| t.name).collect()))
+            .collect();
+        let defaults: Vec<DefaultGroup<'_>> = names
+            .iter()
+            .map(|(t, tools)| (*t, tools.as_slice()))
+            .collect();
+        layout.reconcile(&defaults);
+        let select = &layout.groups[0].tools;
+        assert_eq!(&select[..2], ["Tweak", "Select by Condition"]);
+        assert!(select.iter().any(|t| t == "Select Lasso"));
     }
 
     #[test]
@@ -4810,7 +6223,8 @@ mod tests {
                 "Loft",
                 "Loft along Path",
                 "Skinning",
-                "Bridge"
+                "Bridge",
+                "Drain Hole"
             ]
         );
         for slot in EDIT_GROUPS[4].tools {
@@ -4832,6 +6246,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn command_search_matches_words_any_case_starts_first() {
+        let all = command_matches("");
+        assert_eq!(all.len(), crate::keymap::ACTIONS.len() - 1);
+        assert!(!all.contains(&Action::CommandSearch));
+        let view = command_matches("VIEW");
+        assert_eq!(view.first(), Some(&Action::ViewTop));
+        assert!(view.contains(&Action::ViewPie));
+        assert_eq!(command_matches("select box"), [Action::SelectBox]);
+        assert_eq!(command_matches("box select"), [Action::SelectBox]);
+        assert!(command_matches("zzzz").is_empty());
+    }
+
+    #[test]
+    fn f3_opens_command_search_and_enter_runs_the_highlight() {
+        let mut shell = headless("search");
+        let ctx = egui::Context::default();
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut t = 0.0;
+        for _ in 0..4 {
+            t += 0.5;
+            frame(&ctx, &mut shell, t, Vec::new());
+        }
+        t += 0.1;
+        frame(
+            &ctx,
+            &mut shell,
+            t,
+            vec![key(egui::Key::F3, true), key(egui::Key::F3, false)],
+        );
+        for _ in 0..2 {
+            t += 0.1;
+            frame(&ctx, &mut shell, t, Vec::new());
+        }
+        assert!(shell.search.is_some(), "F3 opens the box");
+        assert!(ctx.egui_wants_keyboard_input(), "the box has the keys");
+        for ch in "lasso".chars() {
+            t += 0.05;
+            frame(&ctx, &mut shell, t, vec![egui::Event::Text(ch.to_string())]);
+        }
+        assert_eq!(shell.search.as_ref().unwrap().query, "lasso");
+        t += 0.1;
+        frame(&ctx, &mut shell, t, vec![key(egui::Key::Enter, true)]);
+        assert!(shell.search.is_none(), "Enter closes the box");
+        assert_eq!(shell.canvas.select_shape(), SelectShape::Lasso);
+    }
+
+    #[test]
+    fn middle_then_right_pans_and_the_release_opens_no_menu() {
+        let mut shell = headless("chord");
+        let ctx = egui::Context::default();
+        let at = egui::pos2(400.0, 400.0);
+        let button = |button, pressed, pos| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let moved = |x: f32, y: f32| egui::Event::PointerMoved(egui::pos2(x, y));
+        let mut t = 0.0;
+        let mut step = |shell: &mut Shell, events: Vec<egui::Event>| {
+            t += 0.05;
+            frame(&ctx, shell, t, events);
+        };
+        for _ in 0..4 {
+            step(&mut shell, vec![moved(at.x, at.y)]);
+        }
+        // Middle drag alone orbits: the target stays.
+        let start = shell.canvas.camera_target();
+        step(
+            &mut shell,
+            vec![button(egui::PointerButton::Middle, true, at)],
+        );
+        for x in [410.0, 420.0, 430.0] {
+            step(&mut shell, vec![moved(x, 400.0)]);
+        }
+        assert_eq!(shell.canvas.camera_target(), start, "middle alone orbits");
+        // Right pressed as well: the drag pans.
+        step(
+            &mut shell,
+            vec![button(
+                egui::PointerButton::Secondary,
+                true,
+                egui::pos2(430.0, 400.0),
+            )],
+        );
+        for x in [440.0, 450.0, 460.0] {
+            step(&mut shell, vec![moved(x, 410.0)]);
+        }
+        let panned = shell.canvas.camera_target();
+        assert_ne!(panned, start, "middle + right pans");
+        // Releasing right, then middle: no menu.
+        let end = egui::pos2(460.0, 410.0);
+        step(
+            &mut shell,
+            vec![button(egui::PointerButton::Secondary, false, end)],
+        );
+        step(
+            &mut shell,
+            vec![button(egui::PointerButton::Middle, false, end)],
+        );
+        step(&mut shell, Vec::new());
+        assert!(!egui::Popup::is_any_open(&ctx), "the chord opens no menu");
+        // A right click on its own still opens the menu.
+        step(
+            &mut shell,
+            vec![button(egui::PointerButton::Secondary, true, end)],
+        );
+        step(
+            &mut shell,
+            vec![button(egui::PointerButton::Secondary, false, end)],
+        );
+        step(&mut shell, Vec::new());
+        assert!(
+            egui::Popup::is_any_open(&ctx),
+            "a right click opens the menu"
+        );
+    }
+
+    #[test]
+    fn shift_wheel_orbits_ctrl_wheel_pans_the_wheel_zooms() {
+        let mut shell = headless("wheel");
+        let ctx = egui::Context::default();
+        let mut t = 0.0;
+        let mut step = |shell: &mut Shell, events: Vec<egui::Event>| {
+            t += 0.05;
+            frame(&ctx, shell, t, events);
+        };
+        let wheel = |modifiers, x: f32, y: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(x, y),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        };
+        for _ in 0..4 {
+            step(
+                &mut shell,
+                vec![egui::Event::PointerMoved(egui::pos2(400.0, 400.0))],
+            );
+        }
+        let distance = |s: &Shell| s.canvas.camera_eye().distance(s.canvas.camera_target());
+        let (target, eye, far) = (
+            shell.canvas.camera_target(),
+            shell.canvas.camera_eye(),
+            distance(&shell),
+        );
+        // Shift + wheel orbits (from the top view, it tilts down): the
+        // target and distance stay, the eye moves.
+        step(&mut shell, vec![wheel(egui::Modifiers::SHIFT, 0.0, -30.0)]);
+        assert_eq!(shell.canvas.camera_target(), target, "Shift orbits");
+        assert!((distance(&shell) - far).abs() < 1e-6);
+        assert!(shell.canvas.camera_eye().distance(eye) > 1e-6);
+        // Ctrl + wheel pans: the target moves, the distance stays.
+        step(&mut shell, vec![wheel(egui::Modifiers::CTRL, 0.0, 30.0)]);
+        assert!(
+            shell.canvas.camera_target().distance(target) > 1e-6,
+            "Ctrl pans"
+        );
+        assert!((distance(&shell) - far).abs() < 1e-6);
+        // The wheel alone zooms: the distance changes.
+        for _ in 0..6 {
+            step(&mut shell, vec![wheel(egui::Modifiers::NONE, 0.0, 60.0)]);
+        }
+        assert!(distance(&shell) < far, "the wheel zooms in");
     }
 
     #[test]

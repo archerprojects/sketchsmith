@@ -1,4 +1,4 @@
-//! SketchSmith — Fuse (booleans) | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Fuse (booleans) | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Fuse combines a base with a target: Union, Difference (the target cut
 //! out of the base) or Intersect (only what both hold).

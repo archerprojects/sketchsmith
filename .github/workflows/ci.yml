@@ -1,7 +1,11 @@
 # SketchSmith — continuous integration
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 #
-# Runs the pre-commit checks: format, lints as errors, all tests.
+# Runs the pre-commit checks: format, lints as errors, all tests; then a
+# release build, and the dependency advisory and licence check. The Rust
+# toolchain is the one `rust-toolchain.toml` pins (rustup installs it on
+# first use); dependencies are exactly `Cargo.lock`'s (`--locked`); the
+# checkout action is pinned to a reviewed commit.
 
 name: CI
 
@@ -16,13 +20,19 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: Release build
+        run: cargo build --workspace --release --locked
+      - name: Advisories and licences
+        run: |
+          cargo install cargo-deny --version 0.22.3 --locked
+          cargo deny --locked check advisories licenses

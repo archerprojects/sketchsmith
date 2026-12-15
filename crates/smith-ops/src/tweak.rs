@@ -1,4 +1,4 @@
-//! SketchSmith — Tweak tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Tweak tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Tools that move the points of a chain, a loop or a selection without
 //! adding or removing any (Blender's LoopTools, for hard modeling):

@@ -1,4 +1,4 @@
-//! SketchSmith — PNG pictures | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — PNG pictures | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A picture of the canvas's view as PNG: the size chosen, the background
 //! as shown or transparent. The pixels come from the application, which

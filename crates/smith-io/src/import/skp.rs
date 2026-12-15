@@ -1,9 +1,11 @@
-//! SketchSmith — SKP import | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — SKP import | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A 2013–2020 `.skp` file, read by `smith-skp`, as an [`Imported`]. The
 //! file's root is built straight into the file's group; its groups come in as
 //! groups and its components as components, each placed as in the file and
-//! nested as in the file. Faces keep their holes and their front (the file's
+//! nested as in the file. Copies of one group share its definition, as in
+//! SketchUp (one is made unique when it is opened), so a file of many copied
+//! groups is held once, not once per copy. Faces keep their holes and their front (the file's
 //! normal); every edge keeps its soft, smooth and hidden flags and its layer;
 //! and a curve's edges are tied back to the curve: a round arc or circle as
 //! one (its segment count the file's edge count), a stretched arc or a plain
@@ -108,6 +110,8 @@ fn convert(model: &SkpModel, name: &str, k: f64) -> Imported {
         },
         components: HashMap::new(),
         building: HashSet::new(),
+        group_definitions: HashMap::new(),
+        building_groups: HashSet::new(),
         materials: HashMap::new(),
         textured: HashSet::new(),
         not_found: HashMap::new(),
@@ -285,6 +289,11 @@ struct Converter<'m> {
     components: HashMap<usize, usize>,
     /// Components being made (a file placing one inside itself).
     building: HashSet<usize>,
+    /// (Definition id, paint its default sides show) → index into the
+    /// import's shared group definitions: group copies share one.
+    group_definitions: HashMap<(usize, Option<usize>), usize>,
+    /// Group definitions being made (a file placing one inside itself).
+    building_groups: HashSet<(usize, Option<usize>)>,
     /// File material id → index into the import's materials.
     materials: HashMap<usize, usize>,
     /// File material ids with an image.
@@ -465,10 +474,11 @@ impl Converter<'_> {
             let layer = self.layer(inst.layer);
             let shown = inst.material.or(inherit);
             if inst.group {
-                let mut child = self.group(&def.entities, &label, depth + 1, shown);
-                child.transform = transform;
-                child.layer = layer;
-                g.children.push(child);
+                // Group copies share their definition, as in SketchUp; one
+                // is made unique when it is opened.
+                if let Some(i) = self.group_definition(def.id, depth, shown) {
+                    g.shared.push((i, transform, label, layer));
+                }
             } else if let Some(i) = self.component(def.id, depth) {
                 if shown.is_some()
                     && self.paints.get(&def.id) == Some(&CopyPaint::Mixed)
@@ -480,6 +490,26 @@ impl Converter<'_> {
             }
         }
         g
+    }
+
+    /// The shared group made from definition `id` with default sides
+    /// showing `shown`, made the first time.
+    fn group_definition(&mut self, id: usize, depth: usize, shown: Option<usize>) -> Option<usize> {
+        let key = (id, shown);
+        if let Some(i) = self.group_definitions.get(&key) {
+            return Some(*i);
+        }
+        if !self.building_groups.insert(key) {
+            return None;
+        }
+        let model = self.model;
+        let def = model.definition(id)?;
+        let g = self.group(&def.entities, &def.name, depth + 1, shown);
+        self.building_groups.remove(&key);
+        let i = self.imported.group_definitions.len();
+        self.imported.group_definitions.push(g);
+        self.group_definitions.insert(key, i);
+        Some(i)
     }
 
     /// The component made from definition `id`, made the first time.
@@ -952,6 +982,47 @@ mod tests {
     }
 
     #[test]
+    fn group_copies_share_one_definition_and_unlike_paint_gets_its_own() {
+        let mut inside = Entities::default();
+        square(&mut inside, 0.0, None, None);
+        let mut model = SkpModel {
+            materials: vec![colour(1, "Paint")],
+            definitions: vec![definition(100, inside)],
+            ..SkpModel::default()
+        };
+        model.root.instances.push(place_of(100, true, None));
+        model.root.instances.push(place_of(100, true, None));
+        model.root.instances.push(place_of(100, true, Some(1)));
+        let imported = convert(&model, "t", MM_PER_INCH);
+        // The two plain copies share one definition; the painted one has
+        // its own, since its default sides show its paint.
+        assert_eq!(imported.group_definitions.len(), 2);
+        let used: Vec<usize> = imported.loose.shared.iter().map(|u| u.0).collect();
+        assert_eq!(used[0], used[1]);
+        assert_ne!(used[0], used[2]);
+        // Placed: three group copies on two definitions, a face each.
+        let mut doc = smith_model::Document::new();
+        let (_, report) = doc
+            .transaction("Import", |d| {
+                super::super::place(d, None, DMat4::IDENTITY, &imported)
+            })
+            .unwrap();
+        assert_eq!(report.counts.faces, 2);
+        let groups: Vec<_> = doc
+            .definition_ids()
+            .filter(|d| {
+                doc.definition(*d).is_some_and(|x| {
+                    x.kind == smith_model::DefinitionKind::Group && x.name == "D100"
+                })
+            })
+            .collect();
+        assert_eq!(groups.len(), 2);
+        let mut users: Vec<usize> = groups.iter().map(|d| doc.instance_users(*d)).collect();
+        users.sort_unstable();
+        assert_eq!(users, [1, 2]);
+    }
+
+    #[test]
     fn a_painted_group_paints_its_default_sides_and_a_face_keeps_its_own() {
         let mut inside = Entities::default();
         square(&mut inside, 0.0, None, None);
@@ -963,7 +1034,7 @@ mod tests {
         };
         model.root.instances.push(place_of(100, true, Some(1)));
         let imported = convert(&model, "t", MM_PER_INCH);
-        let polys = &imported.loose.children[0].polygons;
+        let polys = &imported.group_definitions[imported.loose.shared[0].0].polygons;
         let name = |m: Option<usize>| m.map(|i| imported.materials[i].name.clone());
         assert_eq!(name(polys[0].material).as_deref(), Some("Group Paint"));
         assert_eq!(name(polys[0].back_material).as_deref(), Some("Group Paint"));
@@ -1086,7 +1157,7 @@ mod tests {
             vec![Guide::point(DVec3::new(0.0, 0.0, MM_PER_INCH)).unwrap()]
         );
         assert_eq!(
-            imported.loose.children[0].guides,
+            imported.group_definitions[imported.loose.shared[0].0].guides,
             vec![
                 Guide::line(DVec3::new(MM_PER_INCH, 0.0, 0.0), DVec3::Z).unwrap(),
                 Guide::point(DVec3::new(0.0, 2.0 * MM_PER_INCH, 0.0)).unwrap(),
@@ -1125,7 +1196,12 @@ mod tests {
         model.root.instances.push(place_of(400, true, None));
         let imported = convert(&model, "t", MM_PER_INCH);
         assert_eq!(imported.loose.sections.len(), 2);
-        assert_eq!(imported.loose.children[0].sections.len(), 1);
+        assert_eq!(
+            imported.group_definitions[imported.loose.shared[0].0]
+                .sections
+                .len(),
+            1
+        );
 
         let mut doc = smith_model::Document::new();
         doc.transaction("Import", |d| {

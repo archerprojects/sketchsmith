@@ -1,4 +1,4 @@
-//! SketchSmith — Copy Along Path tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Copy Along Path tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! With one group or component selected, click the path (an edge chain or
 //! curve, open or closed): copies of it, as instances of its definition,

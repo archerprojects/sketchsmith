@@ -1,4 +1,4 @@
-//! SketchSmith — document as plain data | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — document as plain data | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`DocumentData`] is the whole model as plain values linked by *index*
 //! instead of by key: the form the native file format (`smith-io`)
@@ -52,13 +52,14 @@ use crate::error::ModelError;
 use crate::guides::Guide;
 use crate::ids::{
     AnnotationId, CurveId, DefinitionId, EdgeId, FaceId, GuideId, InstanceId, Key, LayerId,
-    MaterialId, SectionId, VertexId, WrapId,
+    MaterialId, SectionId, VertexGroupId, VertexId, WrapId,
 };
 use crate::look::LineStyle;
 use crate::paint::{Mapping, Material, Paint, TextureFrame, Wrap};
 use crate::scenes::{Scene, SceneData};
 use crate::sections::SectionPlane;
 use crate::shapes::{ShapeSpec, SweepRecipe};
+use crate::vertex_groups::VertexGroup;
 
 /// One edge within a face loop, by index: the edge and whether it is walked
 /// end → start.
@@ -150,6 +151,8 @@ pub struct InstanceData {
     pub locked: bool,
     /// Hidden by the user.
     pub hidden: bool,
+    /// The suite material profile it uses (see [`Instance::profile`]).
+    pub profile: Option<u32>,
 }
 
 /// A layer.
@@ -192,6 +195,13 @@ pub struct EntitiesData {
     pub sections: Vec<SectionPlane>,
     /// The wraps its faces are painted with.
     pub wraps: Vec<Wrap>,
+    /// Vertex group names, in the order they were made.
+    pub vertex_groups: Vec<String>,
+    /// Per vertex, its `(group, weight)` pairs (group by index into
+    /// `vertex_groups`); empty when no vertex is in a group.
+    pub vertex_weights: Vec<Vec<(u32, f32)>>,
+    /// Per group, whether its weights are locked; empty when none is.
+    pub vertex_group_locks: Vec<bool>,
 }
 
 /// A definition (group or component) and its geometry.
@@ -226,6 +236,8 @@ pub struct DocumentData {
     pub materials: Vec<Material>,
     /// Present-mode settings saved with the model.
     pub look: ModelLook,
+    /// The `SUITE_shared` root object carried through (JSON text).
+    pub suite_shared: Option<String>,
 }
 
 // ----- writing ---------------------------------------------------------------
@@ -280,7 +292,39 @@ impl Entities {
                 })
                 .collect()
         };
+        // Groups by list order; each vertex's pairs in that order too, so a
+        // file read back saves the same.
+        let group_order: Vec<VertexGroupId> = self.vertex_group_ids().collect();
+        let groups = dense(group_order.iter().copied());
+        let vertex_weights: Vec<Vec<(u32, f32)>> = if self.has_weights() {
+            self.vertices
+                .iter()
+                .map(|(_, v)| {
+                    let mut pairs: Vec<(u32, f32)> =
+                        v.weights().iter().map(|(g, w)| (groups[g], *w)).collect();
+                    pairs.sort_by_key(|(g, _)| *g);
+                    pairs
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let locks: Vec<bool> = group_order
+            .iter()
+            .map(|g| self.vertex_groups.get(*g).is_some_and(VertexGroup::locked))
+            .collect();
         EntitiesData {
+            vertex_group_locks: if locks.iter().any(|l| *l) {
+                locks
+            } else {
+                Vec::new()
+            },
+            vertex_groups: group_order
+                .iter()
+                .filter_map(|g| self.vertex_groups.get(*g))
+                .map(|g| g.name().to_owned())
+                .collect(),
+            vertex_weights,
             positions: self.vertices.iter().map(|(_, v)| v.position()).collect(),
             vertex_edges: self
                 .vertices
@@ -334,6 +378,7 @@ impl Entities {
                     layer: layer(i.layer),
                     locked: i.locked,
                     hidden: i.hidden,
+                    profile: i.profile,
                 })
                 .collect(),
             guides: self.guides.iter().map(|(_, g)| *g).collect(),
@@ -450,6 +495,11 @@ impl EntitiesData {
             return Err(bad("vertex edge lists do not match the vertex count"));
         }
 
+        if !self.vertex_weights.is_empty() && self.vertex_weights.len() != nv {
+            return Err(bad("vertex weights do not match the vertex count"));
+        }
+        let ng = self.vertex_groups.len();
+        let mut weights = self.vertex_weights.into_iter();
         let mut vertices = Vec::with_capacity(nv);
         for (p, list) in self.positions.into_iter().zip(self.vertex_edges) {
             if !p.is_finite() {
@@ -459,7 +509,18 @@ impl EntitiesData {
                 .into_iter()
                 .map(|e| key::<EdgeId>(e, ne, "edge"))
                 .collect::<Result<SmallVec<_>, _>>()?;
-            vertices.push(Vertex::from_parts(p, edges));
+            let mut vertex = Vertex::from_parts(p, edges);
+            for (g, w) in weights.next().unwrap_or_default() {
+                let g = key::<VertexGroupId>(g, ng, "vertex group")?;
+                if !w.is_finite() {
+                    return Err(bad("non-finite vertex weight"));
+                }
+                if !vertex.weights.iter().any(|(x, _)| *x == g) {
+                    vertex.weights.push((g, w.clamp(0.0, 1.0)));
+                }
+            }
+            vertex.weights.sort_by_key(|(g, _)| *g);
+            vertices.push(vertex);
         }
 
         let mut edges = Vec::with_capacity(ne);
@@ -536,6 +597,7 @@ impl EntitiesData {
                 layer: layer(i.layer)?,
                 locked: i.locked,
                 hidden: i.hidden,
+                profile: i.profile,
             });
         }
 
@@ -578,6 +640,23 @@ impl EntitiesData {
         entities.annotations = fill::<AnnotationId, _>(annotations);
         entities.sections = fill::<SectionId, _>(self.sections);
         entities.wraps = fill::<WrapId, _>(self.wraps);
+        if !self.vertex_group_locks.is_empty()
+            && self.vertex_group_locks.len() != self.vertex_groups.len()
+        {
+            return Err(bad("vertex group locks do not match the group count"));
+        }
+        let locks = self.vertex_group_locks;
+        entities.vertex_groups = fill::<VertexGroupId, _>(
+            self.vertex_groups
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| VertexGroup {
+                    name,
+                    locked: locks.get(i).copied().unwrap_or(false),
+                    order: i as i64,
+                })
+                .collect(),
+        );
         for (id, v) in entities.vertices.iter() {
             entities.grid.insert(id, v.position());
         }
@@ -669,6 +748,7 @@ impl Document {
                 .filter_map(|id| self.material(*id).cloned())
                 .collect(),
             look: self.look(),
+            suite_shared: self.suite_shared().map(str::to_owned),
         }
     }
 
@@ -766,35 +846,48 @@ impl Document {
         );
         doc.materials = fill(data.materials);
         doc.look = look;
+        doc.suite_shared = data.suite_shared;
         doc.check_no_recursion()?;
         Ok(doc)
     }
 
     /// Refuses a definition that contains itself, directly or through others.
+    /// Walked with its own stack, not by calling itself, so a file nested
+    /// however deep cannot run the program out of stack.
     fn check_no_recursion(&self) -> Result<(), ModelError> {
-        // Depth-first walk with colours: 1 = on the current path, 2 = done.
-        fn visit(
-            doc: &Document,
-            id: DefinitionId,
-            state: &mut BTreeMap<DefinitionId, u8>,
-        ) -> Result<(), ModelError> {
-            match state.get(&id) {
-                Some(2) => return Ok(()),
-                Some(_) => return Err(ModelError::RecursiveInstance),
-                None => {}
+        // Colours: 1 = on the current path, 2 = done.
+        let mut state: BTreeMap<DefinitionId, u8> = BTreeMap::new();
+        for start in self.definition_ids() {
+            if state.contains_key(&start) {
+                continue;
             }
-            state.insert(id, 1);
-            if let Some(g) = doc.definition_entities(id) {
-                for (_, inst) in g.instances.iter() {
-                    visit(doc, inst.definition, state)?;
+            // Each entry: a definition on the path and the copies inside it
+            // still to visit.
+            let mut stack: Vec<(DefinitionId, Vec<DefinitionId>)> = Vec::new();
+            let inside = |d: DefinitionId| -> Vec<DefinitionId> {
+                self.definition_entities(d)
+                    .map(|g| g.instances.iter().map(|(_, i)| i.definition).collect())
+                    .unwrap_or_default()
+            };
+            state.insert(start, 1);
+            stack.push((start, inside(start)));
+            while let Some((id, next)) = stack.last_mut() {
+                match next.pop() {
+                    Some(child) => match state.get(&child) {
+                        Some(2) => {}
+                        Some(_) => return Err(ModelError::RecursiveInstance),
+                        None => {
+                            state.insert(child, 1);
+                            let more = inside(child);
+                            stack.push((child, more));
+                        }
+                    },
+                    None => {
+                        state.insert(*id, 2);
+                        stack.pop();
+                    }
                 }
             }
-            state.insert(id, 2);
-            Ok(())
-        }
-        let mut state = BTreeMap::new();
-        for id in self.definition_ids() {
-            visit(self, id, &mut state)?;
         }
         Ok(())
     }
@@ -804,6 +897,43 @@ impl Document {
 mod tests {
     use super::*;
     use smith_geom::curve::{Circle, CurveFrame};
+
+    /// `n` groups, each holding a copy of the next.
+    fn chain(n: usize) -> Document {
+        let mut doc = Document::new();
+        doc.transaction("Chain", |d| {
+            let defs: Vec<DefinitionId> = (0..n)
+                .map(|i| d.create_definition(format!("G{i}"), DefinitionKind::Group))
+                .collect();
+            for w in defs.windows(2) {
+                d.add_instance(Some(w[0]), w[1], DMat4::IDENTITY, "")?;
+            }
+            d.add_instance(None, defs[0], DMat4::IDENTITY, "")?;
+            Ok(())
+        })
+        .expect("chain");
+        doc
+    }
+
+    #[test]
+    fn a_very_deep_file_is_checked_without_running_out_of_stack() {
+        // Far deeper than any walk that calls itself could go on a test thread.
+        let doc = chain(100_000);
+        assert!(Document::from_data(doc.to_data()).is_ok());
+    }
+
+    #[test]
+    fn a_group_holding_itself_far_down_is_refused() {
+        let mut data = chain(1_000).to_data();
+        let last = data.definitions.len() - 1;
+        let mut copy = data.definitions[0].entities.instances[0].clone();
+        copy.definition = 0;
+        data.definitions[last].entities.instances.push(copy);
+        assert_eq!(
+            Document::from_data(data).err(),
+            Some(ModelError::RecursiveInstance)
+        );
+    }
 
     /// A square with a circular hole and a dangling line.
     fn sample() -> Document {

@@ -1,4 +1,4 @@
-//! SketchSmith — Make Manifold | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Make Manifold | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`make_manifold`] makes a shell a closed, consistent solid where it can,
 //! in passes, each relying on those before it:

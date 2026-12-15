@@ -1,4 +1,4 @@
-//! SketchSmith — reading XML | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — reading XML | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A small element tree for the XML formats imports read (DAE, and later
 //! SVG), built from `quick-xml`'s events: each element's local name

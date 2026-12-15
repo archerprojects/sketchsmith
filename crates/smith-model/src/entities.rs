@@ -1,4 +1,4 @@
-//! SketchSmith — entities container | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — entities container | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Entity types, read-only queries, and the low-level mutation primitives that
 //! keep back-references consistent. Higher-level sticky operations live in
@@ -27,24 +27,48 @@ use crate::error::ModelError;
 use crate::grid::VertexGrid;
 use crate::guides::Guide;
 use crate::ids::{
-    AnnotationId, CurveId, EdgeId, FaceId, GuideId, InstanceId, LayerId, SectionId, VertexId,
-    WrapId,
+    AnnotationId, CurveId, EdgeId, FaceId, GuideId, InstanceId, LayerId, SectionId, VertexGroupId,
+    VertexId, WrapId,
 };
 use crate::look::{EdgeMark, LineStyle};
 use crate::paint::{Paint, Side, Wrap};
 use crate::sections::SectionPlane;
+use crate::vertex_groups::VertexGroup;
 
-/// A point in the model, with the edges that meet at it.
+/// A point in the model, with the edges that meet at it and its weight in
+/// each vertex group it is in (`vertex_groups.rs`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Vertex {
     position: DVec3,
     edges: SmallVec<[EdgeId; 4]>,
+    /// `(group, weight)`, sorted by group, weights 0 to 1.
+    pub(crate) weights: SmallVec<[(VertexGroupId, f32); 2]>,
 }
 
 impl Vertex {
     /// A vertex with its edge list, as read from a file (`snapshot.rs`).
     pub(crate) fn from_parts(position: DVec3, edges: SmallVec<[EdgeId; 4]>) -> Self {
-        Self { position, edges }
+        Self {
+            position,
+            edges,
+            weights: SmallVec::new(),
+        }
+    }
+
+    /// Whether `self` and `other` differ only in their vertex group
+    /// weights: the test that tells weighting from editing geometry.
+    pub(crate) fn same_but_weights(&self, other: &Self) -> bool {
+        self.position == other.position && self.edges == other.edges
+    }
+
+    /// The vertex groups this vertex is in, with its weight in each.
+    pub fn weights(&self) -> &[(VertexGroupId, f32)] {
+        &self.weights
+    }
+
+    /// Its weight in group `g`, or `None` when it is not in it.
+    pub fn weight(&self, g: VertexGroupId) -> Option<f32> {
+        self.weights.iter().find(|(x, _)| *x == g).map(|(_, w)| *w)
     }
 
     /// Position in mm.
@@ -278,12 +302,19 @@ pub struct Entities {
     pub(crate) sections: Arena<SectionId, SectionPlane>,
     /// The projections Wrap painted faces in this context with.
     pub(crate) wraps: Arena<WrapId, Wrap>,
+    /// The vertex groups of this context, in the order they were made
+    /// (keys only grow); each vertex holds its own weights.
+    pub(crate) vertex_groups: Arena<VertexGroupId, VertexGroup>,
     /// Derived index over vertex positions; rebuilt incrementally, never journaled.
     pub(crate) grid: VertexGrid,
     /// The layer new edges and new faces go on (the document's active
     /// layer; `None` is Base). Pieces of a split edge or face keep the
     /// original's layer. A setting, not geometry: never journaled or compared.
     pub(crate) draw_layer: Option<LayerId>,
+    /// Vertices whose vertex group weights the open edit set itself, so
+    /// the commit does not blend them (`vertex_groups.rs`). Never
+    /// journaled or compared.
+    pub(crate) settled: std::collections::BTreeSet<VertexId>,
 }
 
 impl PartialEq for Entities {
@@ -299,6 +330,7 @@ impl PartialEq for Entities {
             && self.annotations == other.annotations
             && self.sections == other.sections
             && self.wraps == other.wraps
+            && self.vertex_groups == other.vertex_groups
     }
 }
 
@@ -484,10 +516,7 @@ impl Entities {
         if let Some(v) = self.grid.find(p, &self.vertices) {
             return v;
         }
-        let id = self.vertices.insert(Vertex {
-            position: p,
-            edges: SmallVec::new(),
-        });
+        let id = self.vertices.insert(Vertex::from_parts(p, SmallVec::new()));
         self.grid.insert(id, p);
         id
     }
@@ -610,9 +639,28 @@ impl Entities {
     /// if `p` merges with an endpoint, nothing is split and that endpoint returns.
     pub(crate) fn split_edge(&mut self, e: EdgeId, p: DVec3) -> VertexId {
         let [v0, v1] = self.edges[e].vertices;
+        let new = self.find_vertex(p).is_none();
         let vm = self.merge_vertex(p);
         if vm == v0 || vm == v1 {
             return vm;
+        }
+        // A new point on the edge takes its ends' weights, blended by where
+        // it lies along it (Blender's interpolation).
+        if new {
+            let (a, b) = (self.vertices[v0].position, self.vertices[v1].position);
+            let len2 = a.distance_squared(b);
+            let t = if len2 > 0.0 {
+                ((p - a).dot(b - a) / len2).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let blended = crate::vertex_groups::blend(&[
+                (&self.vertices[v0].weights[..], 1.0 - t),
+                (&self.vertices[v1].weights[..], t),
+            ]);
+            if !blended.is_empty() {
+                self.vertices[vm].weights = blended;
+            }
         }
         // e becomes v0–vm; the new edge e2 is vm–v1.
         self.edges[e].vertices[1] = vm;

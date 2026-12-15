@@ -1,4 +1,4 @@
-//! SketchSmith — guides | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — guides | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Guides are construction geometry: endless guide lines and single guide
 //! points that the measuring tools leave behind for placing geometry
@@ -211,9 +211,8 @@ mod tests {
     }
 
     #[test]
-    fn a_groups_guides_are_laid_into_the_snap_view_but_not_erasable() {
+    fn a_groups_guides_are_laid_into_the_snapping_plan_apart_from_its_own() {
         use crate::document::DefinitionKind;
-        use crate::selection::Pickable;
         use smith_geom::DMat4;
         let mut doc = Document::new();
         doc.transaction("Group", |d| {
@@ -229,10 +228,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let view = doc.snap_view(None).unwrap();
-        let (id, g) = view.entities.guides().next().unwrap();
-        assert_eq!(*g, Guide::point(DVec3::new(11.0, 0.0, 0.0)).unwrap());
-        assert!(view.is_outside(Pickable::Guide(id)));
+        let plan = doc.scene_plan(None).unwrap();
+        // Laid in, moved into place, apart from the context's own guides.
+        assert_eq!(
+            plan.guides,
+            [Guide::point(DVec3::new(11.0, 0.0, 0.0)).unwrap()]
+        );
+        assert_eq!(plan.own.guide_count(), 0);
     }
 
     #[test]

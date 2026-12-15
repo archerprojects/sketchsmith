@@ -1,4 +1,4 @@
-//! SketchSmith — model imports | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — model imports | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Brings other programs' files into the model, mirroring the exports so a
 //! round trip comes back the same: OBJ (with its MTL materials and images),
@@ -39,6 +39,7 @@ mod gltf;
 mod obj;
 mod skp;
 mod stl;
+mod suite;
 mod svg;
 mod threemf;
 
@@ -345,6 +346,10 @@ pub struct ImportGroup {
     /// Copies of components inside it: an index into
     /// [`Imported::components`], where, a name, and a layer.
     pub uses: Vec<(usize, DMat4, String, Option<usize>)>,
+    /// Copies of groups that share their geometry (SKP group copies, made
+    /// unique when one is opened): an index into
+    /// [`Imported::group_definitions`], where, a name, and a layer.
+    pub shared: Vec<(usize, DMat4, String, Option<usize>)>,
     /// The layer it is placed on, as a group inside another.
     pub layer: Option<usize>,
     /// Edges with the file's own flags and layers, made if missing.
@@ -361,6 +366,17 @@ pub struct ImportGroup {
     pub sections: Vec<SectionPlane>,
     /// Labels and notes.
     pub texts: Vec<ImportText>,
+    /// Vertex group weights by point (glTF's `_name` point attributes):
+    /// each point with the groups it is in, by name. A point several
+    /// corners share keeps the larger weight in each group.
+    pub weights: Vec<(DVec3, Vec<(String, f32)>)>,
+    /// Vertex groups locked in the file (glTF's `SUITE_shared`
+    /// `locked_groups`), by name.
+    pub locked_groups: Vec<String>,
+    /// The suite material profile the part uses (glTF's `SUITE_shared`
+    /// `profile` on its node): an index into [`Imported::suite_shared`]'s
+    /// profiles.
+    pub profile: Option<u32>,
 }
 
 impl Default for ImportGroup {
@@ -372,6 +388,7 @@ impl Default for ImportGroup {
             lines: Vec::new(),
             children: Vec::new(),
             uses: Vec::new(),
+            shared: Vec::new(),
             layer: None,
             edges: Vec::new(),
             curves: Vec::new(),
@@ -380,6 +397,9 @@ impl Default for ImportGroup {
             guides: Vec::new(),
             sections: Vec::new(),
             texts: Vec::new(),
+            weights: Vec::new(),
+            locked_groups: Vec::new(),
+            profile: None,
         }
     }
 }
@@ -396,6 +416,15 @@ pub struct Imported {
     pub groups: Vec<ImportGroup>,
     /// Components, made once each and placed where groups use them.
     pub components: Vec<ImportGroup>,
+    /// The file's `SUITE_shared` root (glTF; JSON text): the suite's
+    /// material profiles, carried through when the model is saved.
+    pub suite_shared: Option<String>,
+    /// The file's `SUITE_shared` is from a newer suite format version:
+    /// settings this version does not know may be lost.
+    pub suite_newer: bool,
+    /// Groups whose copies share one definition, made once each and placed
+    /// where [`ImportGroup::shared`] names them.
+    pub group_definitions: Vec<ImportGroup>,
     /// Join coplanar neighbours, a mesh of triangles' tidying.
     pub merge_coplanar: bool,
     /// Soften edges on curved surfaces.
@@ -424,6 +453,10 @@ pub struct Imported {
     /// Component copies whose own paint could not come in (copies of one
     /// component painted differently).
     pub copy_paint: usize,
+    /// Files the model names outside its own folder, not read.
+    pub outside: usize,
+    /// Nested groups deeper than the nesting limit, not imported.
+    pub too_deep: usize,
 }
 
 /// What an import brought in.
@@ -451,10 +484,25 @@ pub struct ImportReport {
     pub compressed: usize,
     /// Component copies' paint, not imported.
     pub copy_paint: usize,
+    /// Files outside the model's folder, not read.
+    pub outside: usize,
+    /// Nesting deeper than the limit, not imported.
+    pub too_deep: usize,
+    /// Suite material profiles added to the model's.
+    pub profiles_added: usize,
+    /// Of those, ones sharing a name with one of the model's.
+    pub profiles_same_name: usize,
+    /// Parts' profiles that name no profile in the file, dropped.
+    pub profiles_dropped: usize,
+    /// Whether the file's other suite settings differ from the model's,
+    /// which are kept.
+    pub suite_settings_kept: bool,
+    /// The file's suite section is from a newer suite format version.
+    pub suite_newer: bool,
 }
 
 /// `n` with a space between thousands (`1 240`).
-fn grouped(n: usize) -> String {
+pub(super) fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -534,6 +582,40 @@ impl ImportReport {
             "Component Copy's Paint Skipped",
             "Component Copies' Paint Skipped",
         );
+        add(
+            self.outside,
+            "File Outside the Model's Folder Not Read",
+            "Files Outside the Model's Folder Not Read",
+        );
+        add(
+            self.too_deep,
+            "Group Nested Deeper Than 64 Levels Skipped",
+            "Groups Nested Deeper Than 64 Levels Skipped",
+        );
+        add(
+            self.profiles_added,
+            "Suite Profile Added",
+            "Suite Profiles Added",
+        );
+        add(
+            self.profiles_same_name,
+            "Suite Profile Shares a Name With the Model's",
+            "Suite Profiles Share a Name With the Model's",
+        );
+        add(
+            self.profiles_dropped,
+            "Profile Reference Not Valid, Dropped",
+            "Profile References Not Valid, Dropped",
+        );
+        if self.suite_settings_kept {
+            out.push("Suite Settings Kept From the Model".into());
+        }
+        if self.suite_newer {
+            out.push(
+                "Suite Section From a Newer Version: Settings This Version Does Not Know May Be Lost"
+                    .into(),
+            );
+        }
         if !self.missing.is_empty() {
             out.push(format!(
                 "{}: {}",
@@ -592,14 +674,27 @@ fn read_obj(path: &Path, options: &ImportOptions) -> Result<Imported, IoError> {
     };
     let mut names: Vec<String> = Vec::new();
     for lib in &data.mtllibs {
-        let Ok(text) = std::fs::read(dir.join(lib)) else {
+        let text = match sidecar(dir, lib) {
+            Sidecar::Found(p) => std::fs::read(p),
+            Sidecar::Outside => {
+                imported.outside += 1;
+                continue;
+            }
+            Sidecar::Missing => continue,
+        };
+        let Ok(text) = text else {
             continue;
         };
         for m in obj::parse_mtl(&String::from_utf8_lossy(&text)) {
             let texture = m.map.as_ref().and_then(|file| {
-                let found = [dir.join(file), dir.join(Path::new(file).file_name()?)]
-                    .into_iter()
-                    .find_map(|p| crate::textures::load_image(&p).ok());
+                let found = match sidecar_or_beside(dir, file) {
+                    Sidecar::Found(p) => crate::textures::load_image(&p).ok(),
+                    Sidecar::Outside => {
+                        imported.outside += 1;
+                        return None;
+                    }
+                    Sidecar::Missing => None,
+                };
                 if found.is_none() && !imported.missing.contains(file) {
                     imported.missing.push(file.clone());
                 }
@@ -712,6 +807,11 @@ pub(super) fn separate(group: ImportGroup) -> Vec<ImportGroup> {
         pieces[at].1.lines.push(line);
     }
     let many = pieces.len() > 1;
+    // Each piece takes every weighted point: only its own find a vertex.
+    for (_, piece) in &mut pieces {
+        piece.weights.clone_from(&group.weights);
+        piece.locked_groups.clone_from(&group.locked_groups);
+    }
     pieces
         .into_iter()
         .enumerate()
@@ -733,6 +833,8 @@ pub(super) fn split(mut g: ImportGroup) -> ImportGroup {
         name: g.name.clone(),
         polygons: std::mem::take(&mut g.polygons),
         lines: std::mem::take(&mut g.lines),
+        weights: std::mem::take(&mut g.weights),
+        locked_groups: std::mem::take(&mut g.locked_groups),
         ..ImportGroup::default()
     };
     let pieces = separate(own);
@@ -740,6 +842,8 @@ pub(super) fn split(mut g: ImportGroup) -> ImportGroup {
         let mut one = pieces.into_iter().next().unwrap_or_default();
         g.polygons = std::mem::take(&mut one.polygons);
         g.lines = std::mem::take(&mut one.lines);
+        g.weights = std::mem::take(&mut one.weights);
+        g.locked_groups = std::mem::take(&mut one.locked_groups);
     } else {
         g.children.splice(0..0, pieces);
     }
@@ -766,6 +870,72 @@ pub(super) fn url_path(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The most nested copies an import walks (groups and copies of
+/// components, counted as the file's tree is followed): a small file whose
+/// copies hold copies of copies cannot run away with time or memory.
+pub(super) const MAX_COPIES: usize = 1_000_000;
+
+/// The refusal when a file holds more than [`MAX_COPIES`].
+pub(super) fn too_many_copies() -> IoError {
+    IoError::Limit(format!(
+        "this file holds over {} nested copies, too many to import",
+        grouped(MAX_COPIES)
+    ))
+}
+
+/// What a file a model names (an image, a data file, a material library)
+/// resolves to.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Sidecar {
+    /// The file, inside the model's folder.
+    Found(std::path::PathBuf),
+    /// No such file.
+    Missing,
+    /// A path leading out of the model's folder (absolute, `..`, or a link
+    /// pointing out): never read.
+    Outside,
+}
+
+/// The file `name` that a model in folder `dir` names, resolved inside
+/// `dir`. A relative path into a subfolder works; an absolute path, a `..`
+/// step, or a link leading out of `dir` is [`Sidecar::Outside`], so a
+/// model's file can never make the import read files elsewhere.
+pub(super) fn sidecar(dir: &Path, name: &str) -> Sidecar {
+    use std::path::Component;
+    let rel = Path::new(name);
+    if rel.is_absolute()
+        || !rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Sidecar::Outside;
+    }
+    let (Ok(base), Ok(real)) = (dir.canonicalize(), dir.join(rel).canonicalize()) else {
+        return Sidecar::Missing;
+    };
+    if real.starts_with(&base) {
+        Sidecar::Found(real)
+    } else {
+        Sidecar::Outside
+    }
+}
+
+/// [`sidecar`], or failing that the bare file name in `dir` (an image moved
+/// beside the model).
+pub(super) fn sidecar_or_beside(dir: &Path, name: &str) -> Sidecar {
+    match sidecar(dir, name) {
+        Sidecar::Found(p) => Sidecar::Found(p),
+        first => match Path::new(name)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .map(|f| sidecar(dir, f))
+        {
+            Some(Sidecar::Found(p)) => Sidecar::Found(p),
+            _ => first,
+        },
+    }
 }
 
 /// The texture frame laying an image `size` (mm, width × height) on a face
@@ -839,9 +1009,12 @@ struct Builder<'a> {
     sizes: Vec<DVec2>,
     layers: Vec<Option<LayerId>>,
     components: Vec<Option<DefinitionId>>,
+    group_definitions: Vec<Option<DefinitionId>>,
     report: ImportReport,
     /// Screen notes placed down the top left so far.
     notes: usize,
+    /// How the file's suite profiles join the model's.
+    profiles: suite::ProfileMerge,
 }
 
 impl Builder<'_> {
@@ -1090,12 +1263,45 @@ impl Builder<'_> {
         if self.imported.soften {
             self.report.counts.softened += e.soften_curved(angle);
         }
+        // Vertex groups: each weighted point that is still a vertex.
+        for (p, w) in &g.weights {
+            if let Some(v) = e.find_vertex(*p) {
+                e.merge_named_weights(v, w);
+            }
+        }
+        for name in &g.locked_groups {
+            if let Some(id) = e.vertex_group_by_name(name) {
+                e.set_vertex_group_locked(id, true);
+            }
+        }
         let mut holds = e.face_ids().next().is_some() || e.edge_ids().next().is_some();
         let mut placed = 0;
         for child in &g.children {
             if let Some(c) = self.build(doc, child, DefinitionKind::Group)? {
                 let i = doc.add_instance(Some(def), c, child.transform, child.name.clone())?;
                 self.put_on_layer(doc, def, i, child.layer)?;
+                self.put_profile(doc, def, i, child.profile)?;
+                holds = true;
+                placed += 1;
+            }
+        }
+        for (k, transform, name, layer) in &g.shared {
+            let made = match self.group_definitions.get(*k).copied().flatten() {
+                Some(d) => Some(d),
+                None => {
+                    let made = match self.imported.group_definitions.get(*k) {
+                        Some(d) => self.build(doc, d, DefinitionKind::Group)?,
+                        None => None,
+                    };
+                    if let Some(slot) = self.group_definitions.get_mut(*k) {
+                        *slot = made;
+                    }
+                    made
+                }
+            };
+            if let Some(d) = made {
+                let i = doc.add_instance(Some(def), d, *transform, name.clone())?;
+                self.put_on_layer(doc, def, i, *layer)?;
                 holds = true;
                 placed += 1;
             }
@@ -1122,6 +1328,27 @@ impl Builder<'_> {
             }
         }
         Ok((holds, placed))
+    }
+
+    /// Gives copy `i` in `def` the model's profile for the file's `p`
+    /// ([`suite::ProfileMerge::part`]); one naming no profile is counted.
+    fn put_profile(
+        &mut self,
+        doc: &mut Document,
+        def: DefinitionId,
+        i: InstanceId,
+        p: Option<u32>,
+    ) -> Result<(), ModelError> {
+        let Ok(profile) = self.profiles.part(p) else {
+            self.report.profiles_dropped += 1;
+            return Ok(());
+        };
+        if profile.is_none() {
+            return Ok(());
+        }
+        doc.definition_entities_mut(def)
+            .ok_or(ModelError::NoSuchEntity)?
+            .set_instance_profile(i, profile)
     }
 
     /// Puts copy `i` in `def` on layer `l`, when it names one.
@@ -1158,7 +1385,9 @@ pub fn place(
         sizes: vec![DVec2::ZERO; imported.materials.len()],
         layers: vec![None; imported.layers.len()],
         components: vec![None; imported.components.len()],
+        group_definitions: vec![None; imported.group_definitions.len()],
         notes: 0,
+        profiles: suite::merge(doc.suite_shared(), imported.suite_shared.as_deref()),
         report: ImportReport {
             points: imported.points,
             missing: imported.missing.clone(),
@@ -1169,15 +1398,26 @@ pub fn place(
             compressed: imported.compressed,
             approximate: imported.approximate,
             copy_paint: imported.copy_paint,
+            outside: imported.outside,
+            too_deep: imported.too_deep,
+            suite_newer: imported.suite_newer,
             ..ImportReport::default()
         },
     };
+    // The file's profiles join the model's, as part of the import's step.
+    if let Some(root) = b.profiles.root.take() {
+        doc.set_suite_shared(Some(root));
+    }
+    b.report.profiles_added = b.profiles.added;
+    b.report.profiles_same_name = b.profiles.same_name;
+    b.report.suite_settings_kept = b.profiles.settings_kept;
     let outer = doc.create_definition(imported.name.clone(), DefinitionKind::Group);
     let (_, placed) = b.fill(doc, outer, &imported.loose)?;
     b.report.groups += placed;
     for g in &imported.groups {
         if let Some(def) = b.build(doc, g, DefinitionKind::Group)? {
-            doc.add_instance(Some(outer), def, g.transform, g.name.clone())?;
+            let i = doc.add_instance(Some(outer), def, g.transform, g.name.clone())?;
+            b.put_profile(doc, outer, i, g.profile)?;
             b.report.groups += 1;
         }
     }
@@ -1266,6 +1506,105 @@ v 1.65 0 -0.85
 v 1.65 0 -0.35
 f 9 10 11 12 13 14 15 16
 ";
+
+    /// The Blender OBJ carrying suite profiles `table`, each part on
+    /// profile 0.
+    fn with_profiles(tag: &str, table: &str) -> Imported {
+        let d = dir(tag);
+        let path = d.join("parts.obj");
+        std::fs::write(&path, BLENDER).unwrap();
+        let mut imported =
+            read_import(&path, ImportFormat::Obj, &ImportOptions::default()).unwrap();
+        imported.suite_shared = Some(table.into());
+        for g in &mut imported.groups {
+            g.profile = Some(0);
+        }
+        imported
+    }
+
+    /// How many groups and components in `doc` use a suite profile.
+    fn with_profile(doc: &Document) -> usize {
+        let data = doc.to_data();
+        data.root
+            .instances
+            .iter()
+            .chain(data.definitions.iter().flat_map(|d| &d.entities.instances))
+            .filter(|i| i.profile.is_some())
+            .count()
+    }
+
+    const OAK: &str = r#"{"profiles":[{"name":"Oak"}]}"#;
+    const STEEL: &str = r#"{"profiles":[{"name":"Steel"}]}"#;
+
+    #[test]
+    fn undoing_an_import_takes_its_suite_profiles_with_it() {
+        let imported = with_profiles("suite-undo", OAK);
+        let mut doc = Document::new();
+        doc.root_mut().add_line(DVec3::ZERO, DVec3::X).unwrap();
+        let before = doc.to_data();
+        doc.transaction("Import", |d| place(d, None, DMat4::IDENTITY, &imported))
+            .unwrap();
+        assert_eq!(doc.suite_shared(), Some(OAK));
+        assert_eq!(with_profile(&doc), 2);
+        let after = doc.to_data();
+        doc.undo().unwrap();
+        // Exactly as before: geometry and the suite section.
+        assert_eq!(doc.to_data(), before);
+        doc.redo().unwrap();
+        assert_eq!(doc.to_data(), after);
+        assert_eq!(doc.suite_shared(), Some(OAK));
+    }
+
+    #[test]
+    fn a_failed_import_leaves_no_suite_profiles() {
+        let imported = with_profiles("suite-fail", OAK);
+        let mut doc = Document::new();
+        let before = doc.to_data();
+        let r = doc.transaction("Import", |d| {
+            place(d, None, DMat4::IDENTITY, &imported)?;
+            Err::<(), _>(ModelError::Refused("forced".into()))
+        });
+        assert!(r.is_err());
+        assert_eq!(doc.to_data(), before);
+        assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn an_import_after_one_undone_keeps_its_own_profiles() {
+        let mut doc = Document::new();
+        doc.transaction("Import", |d| {
+            place(d, None, DMat4::IDENTITY, &with_profiles("suite-first", OAK))
+        })
+        .unwrap();
+        doc.undo().unwrap();
+        // The undone file's table is gone, so the next file's is taken and
+        // its parts keep their profiles.
+        doc.transaction("Import", |d| {
+            place(
+                d,
+                None,
+                DMat4::IDENTITY,
+                &with_profiles("suite-second", STEEL),
+            )
+        })
+        .unwrap();
+        assert_eq!(doc.suite_shared(), Some(STEEL));
+        assert_eq!(with_profile(&doc), 2);
+    }
+
+    #[test]
+    fn a_reference_to_no_profile_is_dropped_and_reported() {
+        let mut imported = with_profiles("suite-bad", OAK);
+        imported.groups[0].profile = Some(5);
+        let (doc, _, report) = placed(&imported);
+        assert_eq!(report.profiles_dropped, 1);
+        assert_eq!(with_profile(&doc), 1);
+        assert!(
+            report
+                .lines()
+                .contains(&"1 Profile Reference Not Valid, Dropped".to_owned())
+        );
+    }
 
     #[test]
     fn a_blender_obj_keeps_its_ngons_objects_and_size() {
@@ -1511,6 +1850,77 @@ f 9 10 11 12 13 14 15 16
             )
             .unwrap();
         crate::textures::image_from_bytes("oak.png", bytes).unwrap()
+    }
+
+    #[test]
+    fn files_a_model_names_stay_inside_its_folder() {
+        let root = dir("sidecar");
+        let model = root.join("model");
+        std::fs::create_dir_all(model.join("tex")).unwrap();
+        std::fs::write(model.join("tex/oak.png"), b"x").unwrap();
+        std::fs::write(root.join("secret.txt"), b"s").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), model.join("link.png")).unwrap();
+        assert!(matches!(sidecar(&model, "tex/oak.png"), Sidecar::Found(_)));
+        assert!(matches!(
+            sidecar(&model, "./tex/oak.png"),
+            Sidecar::Found(_)
+        ));
+        assert_eq!(sidecar(&model, "../secret.txt"), Sidecar::Outside);
+        assert_eq!(
+            sidecar(&model, &url_path("%2e%2e/secret.txt")),
+            Sidecar::Outside
+        );
+        let abs = root.join("secret.txt").to_string_lossy().into_owned();
+        assert_eq!(sidecar(&model, &abs), Sidecar::Outside);
+        assert_eq!(
+            sidecar(&model, &format!("file://{abs}")).clone(),
+            Sidecar::Missing
+        );
+        assert_eq!(
+            sidecar(&model, &url_path(&format!("file://{abs}"))),
+            Sidecar::Outside
+        );
+        assert_eq!(sidecar(&model, "link.png"), Sidecar::Outside);
+        assert_eq!(sidecar(&model, "tex/none.png"), Sidecar::Missing);
+        // A path leading out falls back to the bare name beside the model.
+        std::fs::write(model.join("secret.txt"), b"here").unwrap();
+        assert!(matches!(
+            sidecar_or_beside(&model, "../secret.txt"),
+            Sidecar::Found(_)
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_obj_naming_files_outside_its_folder_reads_none_of_them() {
+        let root = dir("obj-outside");
+        let model = root.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(root.join("other.mtl"), "newmtl Red\nKd 1 0 0\n").unwrap();
+        std::fs::write(
+            model.join("box.mtl"),
+            "newmtl Wood\nKd 1 1 1\nmap_Kd /etc/hostname\n",
+        )
+        .unwrap();
+        let obj = model.join("box.obj");
+        std::fs::write(
+            &obj,
+            "mtllib ../other.mtl\nmtllib box.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Wood\nf 1 2 3\n",
+        )
+        .unwrap();
+        let imported = read_import(&obj, ImportFormat::Obj, &print()).unwrap();
+        assert_eq!(imported.outside, 2);
+        assert!(imported.materials.iter().all(|m| m.name != "Red"));
+        assert!(imported.missing.is_empty());
+        let report = ImportReport {
+            outside: imported.outside,
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            report.lines(),
+            ["2 Files Outside the Model's Folder Not Read"]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Reads OBJ `text` as if from a file named `name`.

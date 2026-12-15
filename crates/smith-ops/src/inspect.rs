@@ -1,4 +1,4 @@
-//! SketchSmith — Inspect Faces | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Inspect Faces | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`inspect_faces`] only finds; it changes nothing. Each report line names
 //! what it found and selects it when clicked; the fixes are other tools:

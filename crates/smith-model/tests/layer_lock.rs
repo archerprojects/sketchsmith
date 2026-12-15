@@ -1,4 +1,4 @@
-//! SketchSmith — layer lock and layer command tests | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — layer lock and layer command tests | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Nothing on a locked layer changes: a line drawn across a locked face
 //! (which would split it), a moved vertex it uses, hiding it, and moving a
@@ -96,6 +96,21 @@ fn nothing_on_a_locked_layer_changes() {
     })
     .unwrap();
     assert_eq!(doc.root().face_count(), 2);
+}
+
+#[test]
+fn vertex_weights_on_a_locked_layer_are_refused() {
+    let (mut doc, kept) = square_on_a_layer();
+    set_locked(&mut doc, kept, true);
+    let r = doc.transaction("Assign to Vertex Group", |d| {
+        let e = d.root_mut();
+        let g = e.add_vertex_group("Group");
+        let vs: Vec<_> = e.vertex_ids().collect();
+        e.assign_to_vertex_group(g, &vs, 1.0);
+        Ok(())
+    });
+    assert!(refused(r));
+    assert_eq!(doc.root().vertex_group_count(), 0);
 }
 
 #[test]

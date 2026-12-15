@@ -1,4 +1,4 @@
-//! SketchSmith — units, typed values and formatting | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — units, typed values and formatting | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The typed-value grammar, shared by typing over the model and
 //! every Operation Inputs field.

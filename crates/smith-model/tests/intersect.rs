@@ -1,4 +1,4 @@
-//! SketchSmith — Intersect Faces acceptance tests | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Intersect Faces acceptance tests | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Faces on different planes are cut where both cover the line their
 //! planes share; two overlapping boxes give a closed loop of cut lines.

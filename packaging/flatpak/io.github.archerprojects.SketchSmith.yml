@@ -1,5 +1,5 @@
 # SketchSmith — Flatpak manifest
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 #
 # Built from the working tree. Releases are bundles on GitHub (not Flathub).
 # Regenerate cargo-sources.json whenever Cargo.lock changes:

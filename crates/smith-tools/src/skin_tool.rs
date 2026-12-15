@@ -1,4 +1,4 @@
-//! SketchSmith — Skinning tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Skinning tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Click the frame's edges (a curve's whole run at once; click again to
 //! leave it out), or select them before starting the tool, then press

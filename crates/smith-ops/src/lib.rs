@@ -1,6 +1,6 @@
 //! # smith-ops
 //!
-//! SketchSmith — modelling operations | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — modelling operations | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Pure operations over the model, run inside a transaction by the caller.
 //!
@@ -12,6 +12,7 @@
 //! * [`modify`] — Extrude, Erase, Move, Rotate, Scale, Mirror.
 //! * [`shape`] — Offset (Inset), Divide, Reverse and Orient Faces.
 //! * [`cut`] — Loop Cut and Align.
+//! * [`drain`] — Drain Hole.
 //! * [`organize`] — Make Group, Make Component and Explode.
 //! * [`sweep`] — Extrude along Path, Extrude Edges along Path, Loft, Loft
 //!   along Path and Revolve.
@@ -34,6 +35,7 @@
 pub mod bevel;
 pub mod cleanup;
 pub mod cut;
+pub mod drain;
 pub mod draw;
 pub mod extend;
 pub mod fuse;

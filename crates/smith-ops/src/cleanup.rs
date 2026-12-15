@@ -1,4 +1,4 @@
-//! SketchSmith — Clean Up | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Clean Up | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`clean_up`] tidies the geometry of one context, pass by pass, in this
 //! order (each pass relies on the ones before it):

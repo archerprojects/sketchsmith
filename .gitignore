@@ -1,5 +1,5 @@
 # SketchSmith — git ignore rules
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 
 # Cargo build output
 /target/

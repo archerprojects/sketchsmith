@@ -1,4 +1,4 @@
-//! SketchSmith — journaled entity arena | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — journaled entity arena | v1.1.0 | Tuesday 15 December 2026
 //!
 //! An ordered map from key to entity that can record a *journal*: the first
 //! time an entity is touched (inserted, mutated, or removed) during a
@@ -160,6 +160,37 @@ impl<K: Key, T: Clone + PartialEq> Arena<K, T> {
     }
 
     /// `k`'s saved state in the open journal, if it was touched and existed.
+    /// Whether the map is empty.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// The keys the open journal has touched.
+    pub(crate) fn journal_keys(&self) -> Vec<K> {
+        self.journal
+            .as_ref()
+            .map(|j| j.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether `k` was inserted since the journal began (absent before,
+    /// present now).
+    pub(crate) fn journal_inserted(&self, k: K) -> bool {
+        self.journal
+            .as_ref()
+            .and_then(|j| j.get(&k))
+            .is_some_and(|before| before.is_none() && self.map.contains_key(&k))
+    }
+
+    /// `k` as it was when the journal began: its before-image if touched,
+    /// else as it is now.
+    pub(crate) fn before(&self, k: K) -> Option<&T> {
+        match self.journal.as_ref().and_then(|j| j.get(&k)) {
+            Some(before) => before.as_deref(),
+            None => self.get(k),
+        }
+    }
+
     pub(crate) fn journal_before(&self, k: K) -> Option<&T> {
         self.journal.as_ref()?.get(&k)?.as_deref()
     }

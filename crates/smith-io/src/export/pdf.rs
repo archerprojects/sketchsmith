@@ -1,4 +1,4 @@
-//! SketchSmith — PDF drawings | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — PDF drawings | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A one-page PDF 1.4 of a drawing laid on paper, written by hand: the page
 //! is the paper's size in points, and the drawing is in millimetres through

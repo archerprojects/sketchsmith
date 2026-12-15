@@ -1,4 +1,4 @@
-//! SketchSmith — model exports | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — model exports | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Writes the model for other programs: OBJ (with its MTL file and a
 //! textures folder) and plain glTF for Blender, STL and 3MF for printing,
@@ -30,11 +30,12 @@ mod obj;
 mod page;
 mod pdf;
 mod png;
+mod set;
 mod step;
 mod stl;
 mod svg;
 mod threemf;
-mod zip;
+pub(crate) mod zip;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -750,27 +751,118 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), IoError> {
     crate::write_atomic(path, bytes, 0)
 }
 
-/// Clears the textures folder `dir` left by an earlier export of the same
-/// name: its files are removed, and the folder too once empty. A folder
-/// holding other folders is left as it is.
-pub(crate) fn clear_textures(dir: &Path) -> Result<(), IoError> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let entries: Vec<_> = entries.flatten().collect();
-    if entries.iter().any(|e| e.path().is_dir()) {
-        return Ok(());
-    }
-    for e in entries {
-        fs::remove_file(e.path())?;
-    }
-    fs::remove_dir(dir)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("smith-io-tex-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn img(name: &str, b: &[u8]) -> (String, Vec<u8>) {
+        (name.into(), b.to_vec())
+    }
+
+    /// An export of `images` into `dir`, its main file beside the folder.
+    fn write_textures(
+        dir: &Path,
+        owner: &str,
+        other: &str,
+        images: &[(String, Vec<u8>)],
+    ) -> Result<(), IoError> {
+        set::write_set(&set::ExportSet {
+            textures: dir,
+            owner,
+            other,
+            images,
+            files: vec![(dir.with_file_name(format!("cup.{owner}")), Some(b"m"))],
+        })
+    }
+
+    #[test]
+    fn other_files_in_a_textures_folder_survive_every_export() {
+        let root = folder("survive");
+        let tex = root.join("cup_textures");
+        fs::create_dir_all(&tex).unwrap();
+        fs::write(tex.join("holiday.jpg"), b"photo").unwrap();
+        // An export with no textures leaves the folder and the photo alone.
+        write_textures(&tex, "obj", "gltf", &[]).unwrap();
+        assert_eq!(fs::read(tex.join("holiday.jpg")).unwrap(), b"photo");
+        // One with textures writes beside it.
+        write_textures(&tex, "obj", "gltf", &[img("wood.png", b"w1")]).unwrap();
+        assert_eq!(fs::read(tex.join("wood.png")).unwrap(), b"w1");
+        // Re-exported with other textures: its own old file goes, the photo stays.
+        write_textures(&tex, "obj", "gltf", &[img("oak.png", b"o")]).unwrap();
+        assert!(!tex.join("wood.png").exists());
+        assert_eq!(fs::read(tex.join("holiday.jpg")).unwrap(), b"photo");
+        // And with none: its files go, the folder stays for the photo.
+        write_textures(&tex, "obj", "gltf", &[]).unwrap();
+        assert!(!tex.join("oak.png").exists());
+        assert_eq!(fs::read(tex.join("holiday.jpg")).unwrap(), b"photo");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_the_same_name_not_ours_refuses_the_export() {
+        let root = folder("clash");
+        let tex = root.join("cup_textures");
+        fs::create_dir_all(&tex).unwrap();
+        fs::write(tex.join("wood.png"), b"mine").unwrap();
+        let r = write_textures(&tex, "gltf", "obj", &[img("wood.png", b"new")]);
+        assert!(matches!(r, Err(IoError::NotOurs(_))));
+        assert_eq!(fs::read(tex.join("wood.png")).unwrap(), b"mine");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_re_export_replaces_its_own_files_and_tidies_an_empty_folder() {
+        let root = folder("own");
+        let tex = root.join("cup_textures");
+        write_textures(&tex, "obj", "gltf", &[img("wood.png", b"1")]).unwrap();
+        write_textures(&tex, "obj", "gltf", &[img("wood.png", b"2")]).unwrap();
+        assert_eq!(fs::read(tex.join("wood.png")).unwrap(), b"2");
+        write_textures(&tex, "obj", "gltf", &[]).unwrap();
+        assert!(!tex.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn obj_and_gltf_of_one_name_keep_each_others_files() {
+        let root = folder("shared");
+        let tex = root.join("cup_textures");
+        write_textures(&tex, "obj", "gltf", &[img("wood.png", b"w")]).unwrap();
+        write_textures(
+            &tex,
+            "gltf",
+            "obj",
+            &[img("wood.png", b"w"), img("tile.png", b"t")],
+        )
+        .unwrap();
+        // glTF re-exported without textures: the OBJ's file stays.
+        write_textures(&tex, "gltf", "obj", &[]).unwrap();
+        assert_eq!(fs::read(tex.join("wood.png")).unwrap(), b"w");
+        assert!(!tex.join("tile.png").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_linked_textures_folder_is_never_written_through() {
+        let root = folder("link");
+        let elsewhere = root.join("photos");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("wood.png"), b"photo").unwrap();
+        fs::write(elsewhere.join(".sketchsmith-obj"), b"wood.png\n").unwrap();
+        let tex = root.join("cup_textures");
+        std::os::unix::fs::symlink(&elsewhere, &tex).unwrap();
+        write_textures(&tex, "obj", "gltf", &[]).unwrap();
+        let r = write_textures(&tex, "obj", "gltf", &[img("wood.png", b"new")]);
+        assert!(matches!(r, Err(IoError::NotOurs(_))));
+        assert_eq!(fs::read(elsewhere.join("wood.png")).unwrap(), b"photo");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn units_follow_the_choice() {

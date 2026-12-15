@@ -1,4 +1,4 @@
-//! SketchSmith — Polygon tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Polygon tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Click the centre, then a corner: the radius is measured to the
 //! corners (inscribed in the circle). The polygon lies on the face the centre

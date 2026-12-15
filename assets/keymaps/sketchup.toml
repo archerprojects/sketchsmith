@@ -1,9 +1,11 @@
 # SketchSmith — SketchUp keymap preset
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 #
 # Key names follow egui (`Z`, `Home`, `Escape`, `1` …); modifiers are
 # `Ctrl+`, `Shift+`, `Alt+`. Mouse navigation is common to both presets:
-# middle drag orbits, Shift + middle drag pans, the wheel zooms toward the cursor.
+# middle drag orbits, Shift + middle drag or middle + right drag pans, the wheel zooms toward the cursor.
+# Shift + wheel orbits, Ctrl + wheel pans; on a touchpad a two-finger drag zooms, with Shift it
+# orbits and with Ctrl it pans.
 #
 # Built in and never changed: changing a key in Preferences → Keys copies
 # this table into Custom (`keymap-custom.toml` in the config folder).
@@ -23,6 +25,8 @@ select_all = "Ctrl+A"
 select_none = "Ctrl+T"
 toggle_mode = "Tab"
 view_pie = "`"
+pivot_pie = "."
+snap_pie = "Shift+S"
 line_tool = "L"
 rectangle_tool = "R"
 circle_tool = "C"
@@ -62,6 +66,7 @@ delete = "Delete"
 quit = "Ctrl+Q"
 # Show the last shape's values in the Operation Inputs again (as Blender).
 adjust_last = "F9"
+command_search = "F3"
 # Rotated Rectangle and Polygon have no default key; add one here, e.g.
 # polygon_tool = "Shift+P"
 

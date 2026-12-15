@@ -1,4 +1,4 @@
-//! SketchSmith — offset, divide, slide, dissolve and face direction | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — offset, divide, slide, dissolve and face direction | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Offset (Inset)** ([`offset_face`]) draws a copy of a face's outline and
 //! of each of its holes a set distance into the face (or out of it, for a

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   SketchSmith — MIME type for SketchUp files
-  Version 1.0.0 (initial release) — Thursday 12 November 2026
+  Version 1.1.0 — Tuesday 15 December 2026
   No system MIME type exists for .skp; the name is Apache Tika's (not registered with IANA).
   The magic is the file's opening "SketchUp Model" header, in UTF-16.
 -->

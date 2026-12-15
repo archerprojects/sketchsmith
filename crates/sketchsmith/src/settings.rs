@@ -1,4 +1,4 @@
-//! SketchSmith — user settings | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — user settings | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Persistent user settings, stored as `settings.toml` in the config folder.
 //! A missing or unreadable file falls back to defaults; saving never panics.
@@ -257,6 +257,10 @@ pub struct Settings {
     /// The import window's last choices.
     #[serde(default)]
     pub imports: ImportMemory,
+    /// The Pivot Point setting: what Rotate, Scale,
+    /// Mirror and Flip Along work about.
+    #[serde(default)]
+    pub pivot_point: crate::canvas::PivotPoint,
 }
 
 fn yes() -> bool {
@@ -293,6 +297,7 @@ impl Default for Settings {
             present_tab: 0,
             exports: ExportMemory::default(),
             imports: ImportMemory::default(),
+            pivot_point: crate::canvas::PivotPoint::default(),
         }
     }
 }
@@ -329,6 +334,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(Settings::load(&dir), Settings::default());
         let s = Settings {
+            pivot_point: crate::canvas::PivotPoint::ActiveElement,
             keymap: Preset::Blender,
             panel_side: PanelSide::Left,
             units: UnitSettings {

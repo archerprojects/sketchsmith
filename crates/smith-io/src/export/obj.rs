@@ -1,4 +1,4 @@
-//! SketchSmith — OBJ export | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — OBJ export | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Wavefront OBJ for Blender: `name.obj`, `name.mtl` beside it, and the
 //! texture images in `name_textures/` (only when there are textures), all
@@ -23,10 +23,7 @@ use std::path::Path;
 use glam::{DVec2, DVec3};
 use smith_model::{Document, MaterialId, VertexId};
 
-use super::{
-    ExportOptions, Format, Gathered, clear_textures, num, safe_name, used_materials, write_file,
-    y_up,
-};
+use super::{ExportOptions, Format, Gathered, num, safe_name, used_materials, y_up};
 use crate::error::IoError;
 
 /// The plain face colour (linear), as the native file's viewer layer has it.
@@ -46,8 +43,8 @@ pub(crate) struct ObjFiles {
 }
 
 /// Writes `gathered` from `doc` as `path` (an `.obj`), with its `.mtl` and
-/// textures folder. Files left by an earlier export of the same name are
-/// replaced.
+/// textures folder. Files an earlier export of the same name wrote are
+/// replaced; other files are never touched.
 ///
 /// # Errors
 /// [`IoError::Os`] when a file cannot be written.
@@ -64,15 +61,16 @@ pub fn write_obj(
     let files = obj_files(&stem, doc, gathered, options);
     let mtl = path.with_extension("mtl");
     let textures = path.with_file_name(textures_folder(&stem));
-    clear_textures(&textures)?;
-    if !files.images.is_empty() {
-        std::fs::create_dir_all(&textures)?;
-        for (name, bytes) in &files.images {
-            write_file(&textures.join(name), bytes)?;
-        }
-    }
-    write_file(&mtl, files.mtl.as_bytes())?;
-    write_file(path, files.obj.as_bytes())
+    super::set::write_set(&super::set::ExportSet {
+        textures: &textures,
+        owner: "obj",
+        other: "gltf",
+        images: &files.images,
+        files: vec![
+            (mtl, Some(files.mtl.as_bytes())),
+            (path.to_path_buf(), Some(files.obj.as_bytes())),
+        ],
+    })
 }
 
 /// The textures folder's name for an export named `stem`.
@@ -502,7 +500,11 @@ mod tests {
         write_obj(&dir.join("box.obj"), &doc, &g, &print()).unwrap();
         assert!(dir.join("box.obj").exists());
         assert!(dir.join("box.mtl").exists());
-        assert!(!dir.join("box_textures").exists());
+        // A file the export did not write is never removed.
+        assert_eq!(
+            std::fs::read(dir.join("box_textures/old.png")).unwrap(),
+            b"x"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! SketchSmith — materials and paint | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — materials and paint | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Materials** belong to the document ([`Material`]): a colour, an opacity,
 //! a Metallic switch and an optional image texture whose width is set in mm

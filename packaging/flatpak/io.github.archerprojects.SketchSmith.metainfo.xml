@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   SketchSmith — AppStream metainfo
-  Version 1.0.0 (initial release) — Thursday 12 November 2026
-  Screenshots are in the repository's screenshots/ folder, added by rjv before the push.
+  Version 1.1.0 — Tuesday 15 December 2026
+  Screenshots are in the repository's screenshots/ folder.
 -->
 <component type="desktop-application">
   <id>io.github.archerprojects.SketchSmith</id>
@@ -40,12 +40,15 @@
   <screenshots>
     <screenshot type="default">
       <image>https://raw.githubusercontent.com/archerprojects/sketchsmith/main/screenshots/sketchsmith1.png</image>
+      <caption>A frame drawn from tube, with the Geometry tab's tools</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/archerprojects/sketchsmith/main/screenshots/sketchsmith2.png</image>
+      <caption>The Items tab: the model's groups, each shown or hidden</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/archerprojects/sketchsmith/main/screenshots/sketchsmith3.png</image>
+      <caption>The Layers tab: layers to show, hide and lock</caption>
     </screenshot>
   </screenshots>
   <provides>
@@ -63,6 +66,19 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1.0" date="2026-12-15" type="stable">
+      <url type="details">https://github.com/archerprojects/sketchsmith/releases/tag/v1.1.0</url>
+      <description>
+        <ul>
+          <li>Blender-style vertex groups, with locks shared with MeshForge and SculptWerks</li>
+          <li>Selection tools, pivot point and 3D cursor as in Blender</li>
+          <li>Drain Hole, command search (F3) and mouse and touchpad navigation</li>
+          <li>Material profiles from MeshForge and SculptWerks kept and merged on import</li>
+          <li>Large models of copied groups open and draw quickly</li>
+          <li>Safer saving, exporting and importing</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-11-12" type="stable">
       <url type="details">https://github.com/archerprojects/sketchsmith/releases/tag/v1.0.0</url>
       <description>

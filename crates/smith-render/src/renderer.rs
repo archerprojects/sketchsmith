@@ -1,4 +1,4 @@
-//! SketchSmith — GPU canvas renderer | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — GPU canvas renderer | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Renders the scene into an offscreen texture the size of the canvas area.
 //! The application shows that texture inside the egui layout, which keeps the
@@ -29,6 +29,15 @@
 //!   MSAA. The ISO 128 pattern is cut in the fragment shader in units of the
 //!   line width (never under 1.5 px, so thin patterns stay readable): dash
 //!   12, long dash 24, gap 3, dot 0.5.
+//! * Copies of groups ([`SceneMesh::copies`]): each definition's faces and
+//!   edges are uploaded once, in its own coordinates, and drawn once per
+//!   copy from a per-copy buffer holding the copy's transform (relative to
+//!   the render origin) and how it is shown: the vertex shader carries
+//!   positions and normals into place, a selected copy is tinted with orange
+//!   edges and a faded one has grey edges, and a mirrored copy keeps its
+//!   front faces front. The model's own geometry is one copy with no
+//!   transform. Each definition is one draw per texture run, whatever the
+//!   number of copies.
 //! * Lines: edges and axes. Dashed lines (negative axes, back edges) are dashed
 //!   in the fragment shader with a period of a fixed number of screen pixels.
 //! * Section cut ([`RenderStyle::section`]): faces and edges on the side of
@@ -45,12 +54,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use smith_geom::DVec3;
+use smith_geom::{DMat4, DVec3};
 use smith_model::TextureImage;
 use wgpu::util::DeviceExt;
 
 use crate::camera::Camera;
-use crate::mesh::{FaceVertex, LineVertex, SceneMesh, StyledSegment, axes};
+use crate::mesh::{
+    FADED_EDGE_COLOR, FaceVertex, LineVertex, MeshCopy, SELECTED_EDGE_COLOR, SceneMesh, Shown,
+    StyledSegment, axes,
+};
 
 /// A decoded image for the GPU: RGBA8 sRGB mip levels, largest first, each
 /// `(width, height, pixels)`.
@@ -164,6 +176,8 @@ struct FaceOut {
     @location(4) color: vec4<f32>,
     @location(5) metallic: f32,
     @location(6) side: f32,
+    // -1 for a mirrored copy: its triangles' winding is reversed.
+    @location(7) mirror: f32,
 };
 
 @vertex
@@ -175,12 +189,25 @@ fn vs_face(
     @location(4) color: vec4<f32>,
     @location(5) metallic: f32,
     @location(6) side: f32,
+    // The copy: its transform's columns, then (shown, -, length scale, -).
+    @location(8) m0: vec4<f32>,
+    @location(9) m1: vec4<f32>,
+    @location(10) m2: vec4<f32>,
+    @location(11) m3: vec4<f32>,
+    @location(12) flags: vec4<f32>,
 ) -> FaceOut {
+    let m = mat4x4<f32>(m0, m1, m2, m3);
+    let at = (m * vec4<f32>(p, 1.0)).xyz;
+    // Normals by the inverse transpose: the cofactor matrix, signed by the
+    // determinant.
+    let c = mat3x3<f32>(cross(m1.xyz, m2.xyz), cross(m2.xyz, m0.xyz), cross(m0.xyz, m1.xyz));
+    let det = dot(m0.xyz, cross(m1.xyz, m2.xyz));
     var o: FaceOut;
-    o.pos = u.view_proj * vec4<f32>(p, 1.0);
-    o.normal = n;
-    o.selected = selected;
-    o.rel = p;
+    o.pos = u.view_proj * vec4<f32>(at, 1.0);
+    o.normal = normalize(c * n) * select(1.0, -1.0, det < 0.0);
+    o.mirror = select(1.0, -1.0, det < 0.0);
+    o.selected = select(selected, 1.0, flags.x > 0.5 && flags.x < 1.5 && selected < 1.5);
+    o.rel = at;
     o.uv = uv;
     o.color = color;
     o.metallic = metallic;
@@ -189,7 +216,9 @@ fn vs_face(
 }
 
 @fragment
-fn fs_face(i: FaceOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_face(i: FaceOut, @builtin(front_facing) facing: bool) -> @location(0) vec4<f32> {
+    // A mirrored copy's reversed winding turns its triangles over.
+    let front = facing != (i.mirror < 0.0);
     if (i.selected > 1.5) {
         return u.fill;
     }
@@ -311,13 +340,22 @@ fn vs_line(
     @location(1) color: vec4<f32>,
     @location(2) along: f32,
     @location(3) dashed: f32,
+    // The copy: its transform's columns, (shown, -, length scale, -), and
+    // the colour its edges take (alpha below 0: their own).
+    @location(4) m0: vec4<f32>,
+    @location(5) m1: vec4<f32>,
+    @location(6) m2: vec4<f32>,
+    @location(7) m3: vec4<f32>,
+    @location(8) flags: vec4<f32>,
+    @location(9) edge_color: vec4<f32>,
 ) -> LineOut {
+    let at = (mat4x4<f32>(m0, m1, m2, m3) * vec4<f32>(p, 1.0)).xyz;
     var o: LineOut;
-    o.pos = u.view_proj * vec4<f32>(p, 1.0);
-    o.color = color;
-    o.along = along;
+    o.pos = u.view_proj * vec4<f32>(at, 1.0);
+    o.color = select(color, edge_color, edge_color.a >= 0.0);
+    o.along = along * flags.z;
     o.dashed = dashed;
-    o.rel = p;
+    o.rel = at;
     return o;
 }
 
@@ -345,6 +383,60 @@ struct Uniforms {
     clip: [f32; 4],
     fill: [f32; 4],
     viewport: [f32; 4],
+}
+
+/// One copy as the shaders see it.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct CopyGpu {
+    /// Definition coordinates to render-origin-relative ones, by columns.
+    m: [[f32; 4]; 4],
+    /// x: how it is shown (0 plain, 1 selected, 2 faded); z: how much the
+    /// transform scales lengths (for dashing).
+    flags: [f32; 4],
+    /// The colour its edges take; alpha below 0 keeps their own.
+    edge_color: [f32; 4],
+}
+
+impl CopyGpu {
+    /// The model's own geometry: no transform, shown as built.
+    const OWN: Self = Self {
+        m: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        flags: [0.0, 0.0, 1.0, 0.0],
+        edge_color: [0.0, 0.0, 0.0, -1.0],
+    };
+
+    fn of(copy: &MeshCopy, origin: DVec3) -> Self {
+        let m = DMat4::from_translation(-origin) * copy.transform;
+        let scale = smith_geom::DMat3::from_mat4(copy.transform)
+            .determinant()
+            .abs()
+            .cbrt();
+        let (shown, edge_color) = match copy.shown {
+            Shown::Plain => (0.0, [0.0, 0.0, 0.0, -1.0]),
+            Shown::Selected => (1.0, SELECTED_EDGE_COLOR),
+            Shown::Faded => (2.0, FADED_EDGE_COLOR),
+        };
+        Self {
+            m: m.as_mat4().to_cols_array_2d(),
+            flags: [shown, 0.0, scale as f32, 0.0],
+            edge_color,
+        }
+    }
+}
+
+/// A run of vertices drawn for a range of copies.
+#[derive(Debug, Clone)]
+struct Run {
+    /// Texture slot (faces only).
+    slot: u32,
+    vertices: std::ops::Range<u32>,
+    copies: std::ops::Range<u32>,
 }
 
 #[derive(Default)]
@@ -439,14 +531,20 @@ pub struct CanvasRenderer {
     faces: GpuBuffer,
     wide_pipeline: wgpu::RenderPipeline,
     styled: GpuBuffer,
-    /// Runs of opaque face vertices by texture slot: `(slot, start, count)`.
-    face_runs: Vec<(u32, u32, u32)>,
+    /// Runs of opaque face vertices by texture slot, each for its copies:
+    /// the model's own, then each group's.
+    face_runs: Vec<Run>,
+    /// Runs of edge vertices, each for its copies.
+    edge_runs: Vec<Run>,
+    /// The copies: the model's own geometry first, then each group's copies
+    /// together.
+    copies: GpuBuffer,
     /// See-through triangles, as uploaded, and their centres.
     clear: Vec<[FaceVertex; 3]>,
     clear_centres: Vec<DVec3>,
     /// The see-through triangles sorted for the last view direction.
     clear_buffer: GpuBuffer,
-    clear_runs: Vec<(u32, u32, u32)>,
+    clear_runs: Vec<Run>,
     clear_sorted_for: Option<DVec3>,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -564,6 +662,16 @@ impl CanvasRenderer {
         ];
         let line_attrs =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32, 3 => Float32];
+        // Per copy: transform columns and flags (faces), and the edge colour
+        // (lines).
+        let face_copy_attrs = wgpu::vertex_attr_array![
+            8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4
+        ];
+        let line_copy_attrs = wgpu::vertex_attr_array![
+            4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4,
+            9 => Float32x4
+        ];
+        let copy_size = std::mem::size_of::<CopyGpu>() as u64;
 
         #[allow(clippy::too_many_arguments)]
         let pipeline = |label: &str,
@@ -571,6 +679,7 @@ impl CanvasRenderer {
                         fs: &str,
                         stride: usize,
                         attrs: &[wgpu::VertexAttribute],
+                        copy_attrs: &[wgpu::VertexAttribute],
                         topology,
                         bias: wgpu::DepthBiasState,
                         compare: wgpu::CompareFunction,
@@ -583,11 +692,18 @@ impl CanvasRenderer {
                     module: &shader,
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: stride as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: attrs,
-                    })],
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: stride as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: attrs,
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: copy_size,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: copy_attrs,
+                        }),
+                    ],
                 },
                 primitive: wgpu::PrimitiveState {
                     topology,
@@ -638,6 +754,7 @@ impl CanvasRenderer {
             "fs_face",
             face_size,
             &face_attrs,
+            &face_copy_attrs,
             tris,
             face_bias,
             Greater,
@@ -651,6 +768,7 @@ impl CanvasRenderer {
             "fs_face",
             face_size,
             &face_attrs,
+            &face_copy_attrs,
             tris,
             face_bias,
             Greater,
@@ -663,6 +781,7 @@ impl CanvasRenderer {
             "fs_line",
             line_size,
             &line_attrs,
+            &line_copy_attrs,
             lines,
             no_bias,
             Greater,
@@ -676,6 +795,7 @@ impl CanvasRenderer {
             "fs_line",
             line_size,
             &line_attrs,
+            &line_copy_attrs,
             lines,
             no_bias,
             Less,
@@ -753,6 +873,8 @@ impl CanvasRenderer {
             targets: None,
             faces: GpuBuffer::default(),
             face_runs: Vec::new(),
+            edge_runs: Vec::new(),
+            copies: GpuBuffer::default(),
             clear: Vec::new(),
             clear_centres: Vec::new(),
             clear_buffer: GpuBuffer::default(),
@@ -825,9 +947,53 @@ impl CanvasRenderer {
                 opaque.push(*t);
             }
         }
-        opaque.sort_by_key(|t| t[0].texture);
-        let flat: Vec<FaceVertex> = opaque.iter().flatten().copied().collect();
-        self.face_runs = runs(&flat);
+        // The copies: the model's own geometry first (index 0), then each
+        // group's copies together, so each group draws one range of them.
+        let mut order: Vec<usize> = (0..mesh.copies.len()).collect();
+        order.sort_by_key(|i| mesh.copies[*i].group);
+        let mut gpu = vec![CopyGpu::OWN];
+        let mut ranges: Vec<std::ops::Range<u32>> = vec![0..0; mesh.groups.len()];
+        for i in order {
+            let c = &mesh.copies[i];
+            let at = gpu.len() as u32;
+            if let Some(r) = ranges.get_mut(c.group) {
+                if r.start == r.end {
+                    *r = at..at;
+                }
+                r.end = at + 1;
+            }
+            gpu.push(CopyGpu::of(c, mesh.origin));
+        }
+        self.copies.upload(device, "copies", &gpu);
+        // Faces: the model's own, then each group's once, in runs by texture.
+        let by_texture = |tris: &mut Vec<[FaceVertex; 3]>| tris.sort_by_key(|t| t[0].texture);
+        by_texture(&mut opaque);
+        let mut flat: Vec<FaceVertex> = opaque.iter().flatten().copied().collect();
+        self.face_runs = runs(&flat, 0, 0..1);
+        let mut edges: Vec<LineVertex> = mesh.edges.clone();
+        self.edge_runs = vec![Run {
+            slot: 0,
+            vertices: 0..edges.len() as u32,
+            copies: 0..1,
+        }];
+        for (g, copies) in mesh.groups.iter().zip(&ranges) {
+            if copies.start == copies.end {
+                continue;
+            }
+            let mut tris: Vec<[FaceVertex; 3]> = g.faces.as_chunks::<3>().0.to_vec();
+            by_texture(&mut tris);
+            let start = flat.len() as u32;
+            flat.extend(tris.iter().flatten());
+            self.face_runs
+                .extend(runs(&flat[start as usize..], start, copies.clone()));
+            let start = edges.len() as u32;
+            edges.extend_from_slice(&g.edges);
+            self.edge_runs.push(Run {
+                slot: 0,
+                vertices: start..edges.len() as u32,
+                copies: copies.clone(),
+            });
+        }
         self.faces.upload(device, "faces", &flat);
         let origin = self.origin;
         self.clear_centres = self
@@ -842,7 +1008,7 @@ impl CanvasRenderer {
             })
             .collect();
         self.clear_sorted_for = None;
-        self.edges.upload(device, "edges", &mesh.edges);
+        self.edges.upload(device, "edges", &edges);
         self.styled.upload(device, "styled edges", &mesh.styled);
         self.upload_axes(device);
     }
@@ -862,7 +1028,7 @@ impl CanvasRenderer {
                 .total_cmp(&forward.dot(self.clear_centres[*a]))
         });
         let flat: Vec<FaceVertex> = order.iter().flat_map(|i| self.clear[*i]).collect();
-        self.clear_runs = runs(&flat);
+        self.clear_runs = runs(&flat, 0, 0..1);
         self.clear_buffer.upload(device, "see-through faces", &flat);
     }
 
@@ -1055,12 +1221,15 @@ impl CanvasRenderer {
                 FaceStyle::Shaded | FaceStyle::Monochrome | FaceStyle::HiddenLine
             );
             pass.set_bind_group(1, &self.white, &[]);
+            if let Some(buf) = &self.copies.buffer {
+                pass.set_vertex_buffer(1, buf.slice(..));
+            }
             if opaque && let Some(buf) = &self.faces.buffer {
                 pass.set_pipeline(&self.face_pipeline);
                 pass.set_vertex_buffer(0, buf.slice(..));
-                for (slot, start, count) in &self.face_runs {
-                    pass.set_bind_group(1, &self.slots[*slot as usize], &[]);
-                    pass.draw(*start..*start + *count, 0..1);
+                for r in &self.face_runs {
+                    pass.set_bind_group(1, &self.slots[r.slot as usize], &[]);
+                    pass.draw(r.vertices.clone(), r.copies.clone());
                 }
             }
             pass.set_pipeline(&self.line_pipeline);
@@ -1074,7 +1243,9 @@ impl CanvasRenderer {
             }
             if let Some(buf) = &self.edges.buffer {
                 pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..self.edges.count, 0..1);
+                for r in &self.edge_runs {
+                    pass.draw(r.vertices.clone(), r.copies.clone());
+                }
             }
             if let Some(buf) = &self.styled.buffer {
                 pass.set_pipeline(&self.wide_pipeline);
@@ -1089,7 +1260,9 @@ impl CanvasRenderer {
                 pass.set_pipeline(&self.hidden_line_pipeline);
                 pass.set_bind_group(0, &self.hidden_bind_group, &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..self.edges.count, 0..1);
+                for r in &self.edge_runs {
+                    pass.draw(r.vertices.clone(), r.copies.clone());
+                }
                 pass.set_bind_group(0, &self.bind_group, &[]);
             }
             // See-through paint (and in X-Ray every face): blended last.
@@ -1098,18 +1271,18 @@ impl CanvasRenderer {
                 && let Some(buf) = &self.faces.buffer
             {
                 pass.set_vertex_buffer(0, buf.slice(..));
-                for (slot, start, count) in &self.face_runs {
-                    pass.set_bind_group(1, &self.slots[*slot as usize], &[]);
-                    pass.draw(*start..*start + *count, 0..1);
+                for r in &self.face_runs {
+                    pass.set_bind_group(1, &self.slots[r.slot as usize], &[]);
+                    pass.draw(r.vertices.clone(), r.copies.clone());
                 }
             }
             if matches!(style.faces, FaceStyle::Shaded | FaceStyle::XRay)
                 && let Some(buf) = &self.clear_buffer.buffer
             {
                 pass.set_vertex_buffer(0, buf.slice(..));
-                for (slot, start, count) in &self.clear_runs {
-                    pass.set_bind_group(1, &self.slots[*slot as usize], &[]);
-                    pass.draw(*start..*start + *count, 0..1);
+                for r in &self.clear_runs {
+                    pass.set_bind_group(1, &self.slots[r.slot as usize], &[]);
+                    pass.draw(r.vertices.clone(), r.copies.clone());
                 }
             }
         }
@@ -1123,13 +1296,17 @@ impl CanvasRenderer {
 }
 
 /// Runs of consecutive vertices sharing a texture slot: `(slot, start, count)`.
-fn runs(vertices: &[FaceVertex]) -> Vec<(u32, u32, u32)> {
-    let mut out: Vec<(u32, u32, u32)> = Vec::new();
+fn runs(vertices: &[FaceVertex], start: u32, copies: std::ops::Range<u32>) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
     for (i, v) in vertices.iter().enumerate() {
-        let i = i as u32;
+        let i = start + i as u32;
         match out.last_mut() {
-            Some((slot, _, count)) if *slot == v.texture => *count += 1,
-            _ => out.push((v.texture, i, 1)),
+            Some(r) if r.slot == v.texture => r.vertices.end = i + 1,
+            _ => out.push(Run {
+                slot: v.texture,
+                vertices: i..i + 1,
+                copies: copies.clone(),
+            }),
         }
     }
     out
@@ -1231,5 +1408,37 @@ mod tests {
         let px = unpad_rows(&data, 3, 2, 256);
         assert_eq!(px.len(), 24);
         assert!(px[..12].iter().all(|b| *b == 1) && px[12..].iter().all(|b| *b == 2));
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    use super::*;
+
+    #[test]
+    fn the_shaders_compile_and_validate() {
+        let module = naga::front::wgsl::parse_str(SHADER).expect("WGSL parses");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("WGSL validates");
+    }
+
+    #[test]
+    fn a_copy_carries_its_transform_relative_to_the_origin() {
+        let copy = MeshCopy {
+            group: 0,
+            transform: DMat4::from_translation(DVec3::new(1000.0, 0.0, 0.0))
+                * DMat4::from_scale(DVec3::splat(2.0)),
+            shown: Shown::Selected,
+        };
+        let g = CopyGpu::of(&copy, DVec3::new(990.0, 0.0, 0.0));
+        assert_eq!(g.m[3], [10.0, 0.0, 0.0, 1.0]);
+        assert_eq!(g.m[0][0], 2.0);
+        assert!((g.flags[2] - 2.0).abs() < 1e-6);
+        assert_eq!(g.flags[0], 1.0);
+        assert_eq!(g.edge_color, SELECTED_EDGE_COLOR);
     }
 }

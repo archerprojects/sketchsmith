@@ -1,4 +1,4 @@
-//! SketchSmith — tool icons | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — tool icons | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Original line icons for the Geometry panel, drawn as vectors with the egui
 //! painter. Drawing them in code (rather than shipping image files) keeps them
@@ -22,7 +22,7 @@ pub fn paint(painter: &Painter, rect: Rect, name: &str, color: Color32) -> bool 
         color,
     };
     match name {
-        "Select" => p.poly(
+        "Tweak" => p.poly(
             &[
                 (0.25, 0.1),
                 (0.25, 0.85),
@@ -194,6 +194,16 @@ pub fn paint(painter: &Painter, rect: Rect, name: &str, color: Color32) -> bool 
             for x in [0.65f32, 0.78] {
                 p.line((x, 0.85), (x - 0.12, 0.55));
             }
+        }
+        "Drain Hole" => {
+            // A wall in section with a round hole through it, and a drop
+            // falling out of it.
+            p.line((0.1, 0.3), (0.9, 0.3));
+            p.line((0.1, 0.5), (0.9, 0.5));
+            p.ellipse((0.5, 0.4), 0.12, 0.1);
+            p.line((0.5, 0.6), (0.4, 0.78));
+            p.line((0.5, 0.6), (0.6, 0.78));
+            p.ellipse((0.5, 0.8), 0.1, 0.08);
         }
         "Bridge" => {
             // Two rings joined by a band.
@@ -503,7 +513,7 @@ pub fn paint(painter: &Painter, rect: Rect, name: &str, color: Color32) -> bool 
             p.circle((0.5, 0.5), 0.1);
             p.line((0.15, 0.85), (0.85, 0.15));
         }
-        "Unhide" => {
+        "Unhide" | "Show" => {
             // An open eye.
             p.ellipse((0.5, 0.5), 0.4, 0.22);
             p.circle((0.5, 0.5), 0.1);
@@ -637,6 +647,157 @@ pub fn paint(painter: &Painter, rect: Rect, name: &str, color: Color32) -> bool 
             // A face alone, no points.
             p.face(&[(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)]);
         }
+        "Point Clicked" => {
+            // A pointer on a crossed point.
+            p.line((0.1, 0.35), (0.6, 0.35));
+            p.line((0.35, 0.1), (0.35, 0.6));
+            p.poly(
+                &[
+                    (0.5, 0.5),
+                    (0.5, 0.95),
+                    (0.62, 0.82),
+                    (0.72, 0.95),
+                    (0.8, 0.9),
+                    (0.7, 0.78),
+                    (0.86, 0.78),
+                ],
+                true,
+            );
+        }
+        "Bounding Box Center" => {
+            // A dashed box round its centre point.
+            p.dashed_rect((0.1, 0.1), (0.9, 0.9));
+            p.dot((0.5, 0.5));
+        }
+        "3D Cursor" => {
+            // Blender's cursor: a ring with cross hairs.
+            p.circle((0.5, 0.5), 0.26);
+            p.line((0.5, 0.05), (0.5, 0.3));
+            p.line((0.5, 0.7), (0.5, 0.95));
+            p.line((0.05, 0.5), (0.3, 0.5));
+            p.line((0.7, 0.5), (0.95, 0.5));
+        }
+        "Individual Origins" => {
+            // Two pieces, each with its own point.
+            p.poly(
+                &[(0.08, 0.15), (0.45, 0.15), (0.45, 0.52), (0.08, 0.52)],
+                true,
+            );
+            p.poly(
+                &[(0.55, 0.48), (0.92, 0.48), (0.92, 0.85), (0.55, 0.85)],
+                true,
+            );
+            p.dot((0.265, 0.335));
+            p.dot((0.735, 0.665));
+        }
+        "Median Point" => {
+            // Three points and their middle.
+            p.dot((0.15, 0.8));
+            p.dot((0.85, 0.75));
+            p.dot((0.45, 0.15));
+            p.circle((0.48, 0.57), 0.09);
+        }
+        "Active Element" => {
+            // A face with one corner filled bright.
+            p.poly(
+                &[(0.12, 0.12), (0.88, 0.12), (0.88, 0.88), (0.12, 0.88)],
+                true,
+            );
+            p.blob((0.88, 0.12), 0.12);
+        }
+        "Select Box" => {
+            // A dashed box, the pointer at its corner.
+            p.dashed_rect((0.08, 0.08), (0.72, 0.72));
+            p.poly(
+                &[
+                    (0.62, 0.62),
+                    (0.62, 0.95),
+                    (0.72, 0.85),
+                    (0.8, 0.95),
+                    (0.86, 0.9),
+                    (0.78, 0.8),
+                    (0.92, 0.8),
+                ],
+                true,
+            );
+        }
+        "Select Lasso" => {
+            // A loose loop with its tail.
+            p.curve(|t| {
+                let a = t * std::f32::consts::TAU;
+                (
+                    0.5 + 0.38 * a.cos(),
+                    0.42 + 0.3 * a.sin() + 0.04 * (3.0 * a).sin(),
+                )
+            });
+            p.line((0.5, 0.72), (0.38, 0.95));
+        }
+        "Select Circle" => {
+            // A circle round the pointer.
+            p.circle((0.45, 0.45), 0.36);
+            p.dot((0.45, 0.45));
+        }
+        "Invert" => {
+            // A box half filled.
+            p.poly(
+                &[(0.12, 0.12), (0.88, 0.12), (0.88, 0.88), (0.12, 0.88)],
+                true,
+            );
+            p.face(&[(0.12, 0.12), (0.5, 0.12), (0.5, 0.88), (0.12, 0.88)]);
+        }
+        "Grow" => {
+            // A face with arrows out.
+            p.face(&[(0.36, 0.36), (0.64, 0.36), (0.64, 0.64), (0.36, 0.64)]);
+            for (a, b) in [
+                ((0.5, 0.3), (0.5, 0.06)),
+                ((0.5, 0.7), (0.5, 0.94)),
+                ((0.3, 0.5), (0.06, 0.5)),
+                ((0.7, 0.5), (0.94, 0.5)),
+            ] {
+                p.line(a, b);
+            }
+            p.poly(&[(0.4, 0.16), (0.5, 0.06), (0.6, 0.16)], false);
+            p.poly(&[(0.4, 0.84), (0.5, 0.94), (0.6, 0.84)], false);
+            p.poly(&[(0.16, 0.4), (0.06, 0.5), (0.16, 0.6)], false);
+            p.poly(&[(0.84, 0.4), (0.94, 0.5), (0.84, 0.6)], false);
+        }
+        "Shrink" => {
+            // A face with arrows in.
+            p.face(&[(0.36, 0.36), (0.64, 0.36), (0.64, 0.64), (0.36, 0.64)]);
+            for (a, b) in [
+                ((0.5, 0.06), (0.5, 0.28)),
+                ((0.5, 0.94), (0.5, 0.72)),
+                ((0.06, 0.5), (0.28, 0.5)),
+                ((0.94, 0.5), (0.72, 0.5)),
+            ] {
+                p.line(a, b);
+            }
+            p.poly(&[(0.42, 0.2), (0.5, 0.28), (0.58, 0.2)], false);
+            p.poly(&[(0.42, 0.8), (0.5, 0.72), (0.58, 0.8)], false);
+            p.poly(&[(0.2, 0.42), (0.28, 0.5), (0.2, 0.58)], false);
+            p.poly(&[(0.8, 0.42), (0.72, 0.5), (0.8, 0.58)], false);
+        }
+        "Loop Select" => {
+            // A ring of faces round a band, the loop drawn thick.
+            p.ellipse((0.5, 0.5), 0.42, 0.24);
+            p.ellipse((0.5, 0.5), 0.2, 0.1);
+            p.ellipse_thick((0.5, 0.5), 0.31, 0.17);
+        }
+        "Ring Select" => {
+            // Two rails and the rungs across them.
+            p.line((0.12, 0.2), (0.12, 0.8));
+            p.line((0.88, 0.2), (0.88, 0.8));
+            for y in [0.25, 0.42, 0.58, 0.75] {
+                p.line((0.12, y), (0.88, y));
+            }
+        }
+        "Vertex Groups" => {
+            // A triangle with a point at each corner.
+            p.poly(&[(0.12, 0.85), (0.88, 0.85), (0.5, 0.15)], true);
+            p.dot((0.12, 0.85));
+            p.dot((0.88, 0.85));
+            p.dot((0.5, 0.15));
+        }
         "Select All" => {
             // Everything inside the selection box.
             p.dashed_rect((0.08, 0.08), (0.92, 0.92));
@@ -677,7 +838,7 @@ pub fn paint(painter: &Painter, rect: Rect, name: &str, color: Color32) -> bool 
             );
             p.poly(&[(0.3, 0.36), (0.7, 0.36), (0.7, 0.8), (0.3, 0.8)], true);
         }
-        "Select by Type" => {
+        "Select by Condition" => {
             p.circle((0.28, 0.28), 0.17);
             p.poly(
                 &[(0.56, 0.12), (0.88, 0.12), (0.88, 0.44), (0.56, 0.44)],
@@ -841,9 +1002,25 @@ pub const NAMES_SET: &[&str] = NAMES;
 
 /// Every icon name.
 pub const NAMES: &[&str] = &[
-    "Select",
+    "Tweak",
     "Select Connected",
-    "Select by Type",
+    "Select by Condition",
+    "Select Box",
+    "Select Lasso",
+    "Select Circle",
+    "Invert",
+    "Grow",
+    "Shrink",
+    "Loop Select",
+    "Ring Select",
+    "Show",
+    "Vertex Groups",
+    "Point Clicked",
+    "Bounding Box Center",
+    "3D Cursor",
+    "Individual Origins",
+    "Median Point",
+    "Active Element",
     "Select Vertices",
     "Select Edges",
     "Select Faces",
@@ -882,6 +1059,7 @@ pub const NAMES: &[&str] = &[
     "Trim / Extend",
     "Extend to Face",
     "Bridge",
+    "Drain Hole",
     "Bisector",
     "Space",
     "Circle Loop",

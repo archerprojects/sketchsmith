@@ -1,121 +1,193 @@
-//! SketchSmith — snapping view | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — snapping scene | v1.1.0 | Tuesday 15 December 2026
 //!
-//! A [`SnapView`] is what the cursor sees in one context: a copy of the
-//! context's own geometry, with the geometry of every group and component
-//! placed in it (nested ones too) laid in at its placement. It exists so
-//! inference can snap to a group's points, edges and faces from outside it,
-//! and so a click on a group finds its surface.
+//! A [`ScenePlan`] is what the cursor sees in one context, set out so each
+//! group's geometry is held once however many copies of it are placed: the
+//! context's own geometry, the geometry of each group and component that
+//! shows in it (one entry per definition), and a list of placements, each a
+//! definition's geometry at a transform. Picking and inference search each
+//! definition's geometry in its own coordinates and carry the results into
+//! place, so a model of many copies costs no more than its distinct parts.
 //!
-//! The copy keeps the context's own entities under their own keys, so a snap
-//! to loose geometry names the real entity. Group geometry is inserted as it
-//! is, without the sticky rules: nothing splits or merges, and the copy is
-//! never edited or saved. Each inserted edge and face records the group (the
-//! top-level instance in this context) it came from; [`SnapView::owner`]
-//! answers which.
+//! Each placement records the group (the top-level instance in this
+//! context) it came from, for picking and snapping the group whole.
 //!
-//! While a group is open for editing ([`Document::snap_view_in`]), the
-//! geometry outside it — the rest of the model and the levels between — is
-//! laid in too, carried into the open group's coordinates and marked as
-//! outside ([`SnapView::is_outside`]): it can be snapped to, never picked.
+//! While a group is open for editing ([`Document::scene_plan_in`]), the
+//! levels outside it — the rest of the model and the levels between — are
+//! placed too, carried into the open group's coordinates with no owner: there
+//! to be snapped to, never picked.
 //!
-//! The context's own guides come with the copy; guides inside groups, and
+//! The context's own guides come with the plan; guides inside groups, and
 //! outside the group being edited, are laid in moved into place, there to
 //! see and snap to but not to erase.
 //!
 //! What cannot be seen is left out: hidden faces, faces and edges on layers
 //! switched off, hidden edges, and groups that are hidden or on layers
-//! switched off. An edge
-//! that still bounds a face that is shown stays, since the face's outline
-//! needs it.
+//! switched off. An edge that still bounds a face that is shown stays, since
+//! the face's outline needs it. Nesting is followed 64 levels deep, and at
+//! most [`MAX_PLACEMENTS`] copies are placed; past that the plan says it is
+//! incomplete.
 
 use std::collections::BTreeMap;
 
 use smallvec::SmallVec;
-use smith_geom::plane::Plane;
-use smith_geom::{DMat3, DMat4};
+use smith_geom::DMat4;
 
-use crate::curves::CurveRecord;
 use crate::document::Document;
-use crate::entities::{Edge, EdgeUse, Entities, Face, Vertex};
-use crate::ids::{CurveId, DefinitionId, EdgeId, FaceId, GuideId, InstanceId, VertexId};
-use crate::selection::Pickable;
+use crate::entities::{Edge, Entities, Vertex};
+use crate::guides::Guide;
+use crate::ids::{DefinitionId, EdgeId, FaceId, InstanceId};
 
-/// A context's geometry with its groups' geometry laid in (see the module
+/// The most copies a plan places: far beyond any real model's, and a file
+/// of copies of copies stops here instead of running away with memory.
+pub const MAX_PLACEMENTS: usize = 1_000_000;
+
+/// A context's geometry and its groups', each held once (see the module
 /// documentation).
-#[derive(Debug, Clone)]
-pub struct SnapView {
-    /// The combined geometry.
-    pub entities: Entities,
-    edge_owner: BTreeMap<EdgeId, InstanceId>,
-    face_owner: BTreeMap<FaceId, InstanceId>,
-    outside_edges: std::collections::BTreeSet<EdgeId>,
-    outside_faces: std::collections::BTreeSet<FaceId>,
-    /// Guides laid in from groups and from outside the group being edited:
-    /// shown and snapped to, never erased from here.
-    laid_guides: std::collections::BTreeSet<GuideId>,
+#[derive(Debug, Clone, Default)]
+pub struct ScenePlan {
+    /// The open context's own geometry that can be seen, under its own keys.
+    pub own: Entities,
+    /// The geometry that can be seen of each definition placed (and of each
+    /// level outside an open group), in its own coordinates.
+    pub sources: Vec<Entities>,
+    /// The copies.
+    pub placements: Vec<Placement>,
+    /// Guides from groups and from outside the group being edited, moved
+    /// into place.
+    pub guides: Vec<Guide>,
+    /// More than [`MAX_PLACEMENTS`] copies, or nesting deeper than 64
+    /// levels: some copies were left out.
+    pub incomplete: bool,
 }
 
-impl SnapView {
-    /// The group or component that `p` belongs to, when it came from one.
-    pub fn owner(&self, p: Pickable) -> Option<InstanceId> {
-        match p {
-            Pickable::Edge(e) => self.edge_owner.get(&e).copied(),
-            Pickable::Face(f) => self.face_owner.get(&f).copied(),
-            Pickable::Instance(i) => Some(i),
-            // Vertices are picked from the context itself, never the view.
-            Pickable::Guide(_) | Pickable::Vertex(_) => None,
+/// One copy of a source's geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// Index into [`ScenePlan::sources`].
+    pub source: usize,
+    /// Source coordinates to the context's.
+    pub transform: DMat4,
+    /// The group in the context it belongs to; `None` for geometry outside
+    /// the group being edited.
+    pub owner: Option<InstanceId>,
+}
+
+/// Builds a plan.
+struct Planner<'d> {
+    doc: &'d Document,
+    plan: ScenePlan,
+    /// Source index of each context already set out.
+    index: BTreeMap<Option<DefinitionId>, usize>,
+}
+
+impl Planner<'_> {
+    /// The source for context `ctx`, set out once.
+    fn source(&mut self, ctx: Option<DefinitionId>) -> Option<usize> {
+        if let Some(i) = self.index.get(&ctx) {
+            return Some(*i);
         }
+        let mut e = self.doc.context(ctx)?.clone();
+        strip_unseen(&mut e, &|l| self.doc.layer_visible(l));
+        self.plan.sources.push(e);
+        let i = self.plan.sources.len() - 1;
+        self.index.insert(ctx, i);
+        Some(i)
     }
 
-    /// Whether `p` is geometry outside the group being edited: there to snap
-    /// to, not to pick.
-    pub fn is_outside(&self, p: Pickable) -> bool {
-        match p {
-            Pickable::Edge(e) => self.outside_edges.contains(&e),
-            Pickable::Face(f) => self.outside_faces.contains(&f),
-            Pickable::Instance(_) | Pickable::Vertex(_) => false,
-            Pickable::Guide(g) => self.laid_guides.contains(&g),
+    /// Places context `ctx` at `m` for `owner`, then the groups in it (all
+    /// but `skip`) at `depth` + 1.
+    fn place(
+        &mut self,
+        ctx: Option<DefinitionId>,
+        m: DMat4,
+        owner: Option<InstanceId>,
+        depth: u32,
+        skip: Option<InstanceId>,
+    ) {
+        if self.plan.placements.len() >= MAX_PLACEMENTS {
+            self.plan.incomplete = true;
+            return;
         }
-    }
-
-    /// The edges laid in for group `owner`, as end points.
-    pub fn owned_lines(&self, owner: InstanceId) -> Vec<[smith_geom::DVec3; 2]> {
-        self.edge_owner
+        let Some(source) = self.source(ctx) else {
+            return;
+        };
+        self.plan.placements.push(Placement {
+            source,
+            transform: m,
+            owner,
+        });
+        let guides: Vec<Guide> = self.plan.sources[source]
+            .guides
             .iter()
-            .filter(|(_, o)| **o == owner)
-            .filter_map(|(e, _)| self.entities.edge_points(*e))
-            .map(|(a, b)| [a, b])
-            .collect()
+            .map(|(_, g)| g.transformed(&m))
+            .collect();
+        self.plan.guides.extend(guides);
+        self.nested(ctx, m, owner, depth, skip);
+    }
+
+    /// Places the groups shown in context `ctx` (all but `skip`).
+    fn nested(
+        &mut self,
+        ctx: Option<DefinitionId>,
+        m: DMat4,
+        owner: Option<InstanceId>,
+        depth: u32,
+        skip: Option<InstanceId>,
+    ) {
+        let Some(e) = self.doc.context(ctx) else {
+            return;
+        };
+        let nested: Vec<_> = e
+            .instances
+            .iter()
+            .filter(|(k, i)| Some(*k) != skip && !i.hidden && self.doc.layer_visible(i.layer))
+            .map(|(_, i)| (i.definition, m * i.transform))
+            .collect();
+        if nested.is_empty() {
+            return;
+        }
+        if depth >= 64 {
+            self.plan.incomplete = true;
+            return;
+        }
+        for (d, t) in nested {
+            self.place(Some(d), t, owner, depth + 1, None);
+        }
     }
 }
 
 impl Document {
-    /// The snapping view of context `ctx` (`None` = the root); `None` when
+    /// The snapping plan of context `ctx` (`None` = the root); `None` when
     /// the context does not exist.
-    pub fn snap_view(&self, ctx: Option<DefinitionId>) -> Option<SnapView> {
-        let here = self.context(ctx)?;
-        let mut view = SnapView {
-            entities: here.clone(),
-            edge_owner: BTreeMap::new(),
-            face_owner: BTreeMap::new(),
-            outside_edges: Default::default(),
-            outside_faces: Default::default(),
-            laid_guides: Default::default(),
+    pub fn scene_plan(&self, ctx: Option<DefinitionId>) -> Option<ScenePlan> {
+        let mut own = self.context(ctx)?.clone();
+        strip_unseen(&mut own, &|l| self.layer_visible(l));
+        let mut p = Planner {
+            doc: self,
+            plan: ScenePlan {
+                own,
+                ..ScenePlan::default()
+            },
+            index: BTreeMap::new(),
         };
-        strip_unseen(&mut view.entities, &|l| self.layer_visible(l));
-        for (id, inst) in here.instances.iter() {
-            if !inst.hidden && self.layer_visible(inst.layer) {
-                self.lay_in(&mut view, inst.definition, &inst.transform, Some(id), 0);
-            }
+        let tops: Vec<_> = self
+            .context(ctx)?
+            .instances
+            .iter()
+            .filter(|(_, i)| !i.hidden && self.layer_visible(i.layer))
+            .map(|(id, i)| (id, i.definition, i.transform))
+            .collect();
+        for (id, d, t) in tops {
+            p.place(Some(d), t, Some(id), 0, None);
         }
-        Some(view)
+        Some(p.plan)
     }
 
-    /// The snapping view of the group at the end of `path` (instances from
-    /// the root down, the last one open for editing), with everything
-    /// outside it laid in as outside geometry, in its coordinates. An empty
-    /// path is the root's view.
-    pub fn snap_view_in(&self, path: &[InstanceId]) -> Option<SnapView> {
+    /// The snapping plan of the group at the end of `path` (instances from
+    /// the root down, the last one open for editing), with every level
+    /// outside it placed as outside geometry, in its coordinates. An empty
+    /// path is the root's plan.
+    pub fn scene_plan_in(&self, path: &[InstanceId]) -> Option<ScenePlan> {
         // The contexts along the path, and each level's placement in world.
         let mut ctxs: Vec<Option<DefinitionId>> = vec![None];
         let mut placed: Vec<DMat4> = vec![DMat4::IDENTITY];
@@ -126,192 +198,19 @@ impl Document {
             placed.push(*placed.last()? * inst.transform);
         }
         let inner = *ctxs.last()?;
-        let mut view = self.snap_view(inner)?;
+        let plan = self.scene_plan(inner)?;
         let to_inner = placed.last()?.inverse();
+        let mut p = Planner {
+            doc: self,
+            index: BTreeMap::new(),
+            plan,
+        };
         // Each level above the open group: its own geometry, and its groups
         // other than the one on the path.
         for (level, id) in path.iter().enumerate() {
-            let here = ctxs[level];
-            let m = to_inner * placed[level];
-            let Some(full) = self.context(here) else {
-                continue;
-            };
-            self.lay_in_entities(&mut view, full, &m, None, 0, Some(*id));
+            p.place(ctxs[level], to_inner * placed[level], None, 0, Some(*id));
         }
-        Some(view)
-    }
-
-    /// Whether context `ctx` has anything the snapping view would differ in:
-    /// groups, or anything hidden or on a layer switched off.
-    pub fn needs_snap_view(&self, ctx: Option<DefinitionId>) -> bool {
-        let Some(e) = self.context(ctx) else {
-            return false;
-        };
-        e.instances.iter().next().is_some()
-            || e.faces
-                .iter()
-                .any(|(_, f)| f.attributes.hidden || !self.layer_visible(f.attributes.layer))
-            || e.edges
-                .iter()
-                .any(|(_, x)| x.flags.hidden || !self.layer_visible(x.flags.layer))
-    }
-
-    /// Lays `definition`'s geometry (and its nested groups') into `view` at
-    /// `m`, owned by `owner`.
-    fn lay_in(
-        &self,
-        view: &mut SnapView,
-        definition: DefinitionId,
-        m: &DMat4,
-        owner: Option<InstanceId>,
-        depth: u32,
-    ) {
-        let Some(full) = self.context(Some(definition)) else {
-            return;
-        };
-        self.lay_in_entities(view, full, m, owner, depth, None);
-    }
-
-    /// Lays `full`'s geometry (what can be seen) and its groups' (all but
-    /// `skip`) into `view` at `m`, owned by `owner`, or as outside geometry
-    /// for `None`.
-    fn lay_in_entities(
-        &self,
-        view: &mut SnapView,
-        full: &Entities,
-        m: &DMat4,
-        owner: Option<InstanceId>,
-        depth: u32,
-        skip: Option<InstanceId>,
-    ) {
-        let mut src = full.clone();
-        strip_unseen(&mut src, &|l| self.layer_visible(l));
-        let src = &src;
-
-        // Guides, moved into place.
-        for (_, g) in src.guides.iter() {
-            let id = view.entities.guides.insert(g.transformed(m));
-            view.laid_guides.insert(id);
-        }
-
-        let dst = &mut view.entities;
-
-        // Vertices first, with their edge lists filled in once the edges exist.
-        let mut vmap: BTreeMap<VertexId, VertexId> = BTreeMap::new();
-        for (k, v) in src.vertices.iter() {
-            let p = m.transform_point3(v.position());
-            let nk = dst.vertices.insert(Vertex::from_parts(p, SmallVec::new()));
-            dst.grid.insert(nk, p);
-            vmap.insert(k, nk);
-        }
-        // Curves a transform can carry stay curves; others become plain edges.
-        let mut cmap: BTreeMap<CurveId, CurveId> = BTreeMap::new();
-        for (k, c) in src.curves.iter() {
-            if let Some(curve) = c.curve.transformed(m) {
-                let nk = dst.curves.insert(CurveRecord {
-                    curve,
-                    segments: c.segments,
-                    edges: Vec::new(),
-                });
-                cmap.insert(k, nk);
-            }
-        }
-        let mut emap: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
-        let mut vertex_edges: BTreeMap<VertexId, SmallVec<[EdgeId; 4]>> = BTreeMap::new();
-        for (k, e) in src.edges.iter() {
-            let [a, b] = e.vertices();
-            let (Some(na), Some(nb)) = (vmap.get(&a), vmap.get(&b)) else {
-                continue;
-            };
-            let curve = e.curve.and_then(|c| cmap.get(&c).copied());
-            let nk = dst.edges.insert(Edge::from_parts(
-                [*na, *nb],
-                SmallVec::new(),
-                curve,
-                e.flags,
-            ));
-            if let Some(c) = curve {
-                dst.curves[c].edges.push(nk);
-            }
-            vertex_edges.entry(*na).or_default().push(nk);
-            vertex_edges.entry(*nb).or_default().push(nk);
-            emap.insert(k, nk);
-            match owner {
-                Some(o) => {
-                    view.edge_owner.insert(nk, o);
-                }
-                None => {
-                    view.outside_edges.insert(nk);
-                }
-            }
-        }
-        for (v, list) in vertex_edges {
-            let p = dst.vertices[v].position();
-            dst.vertices[v] = Vertex::from_parts(p, list);
-        }
-
-        // Faces, with planes carried by the transform (normals by the
-        // inverse transpose).
-        let normals = DMat3::from_mat4(*m).inverse().transpose();
-        let mut edge_faces: BTreeMap<EdgeId, SmallVec<[FaceId; 2]>> = BTreeMap::new();
-        for (_, f) in src.faces.iter() {
-            let carry = |l: &[EdgeUse]| -> Option<Vec<EdgeUse>> {
-                l.iter()
-                    .map(|u| {
-                        emap.get(&u.edge).map(|e| EdgeUse {
-                            edge: *e,
-                            reversed: u.reversed,
-                        })
-                    })
-                    .collect()
-            };
-            let Some(outer) = carry(&f.outer) else {
-                continue;
-            };
-            let Some(inner) = f.inner.iter().map(|l| carry(l)).collect::<Option<Vec<_>>>() else {
-                continue;
-            };
-            let point = m.transform_point3(f.plane.origin());
-            let Ok(plane) = Plane::from_point_normal(point, normals * f.plane.normal()) else {
-                continue;
-            };
-            let edges: Vec<EdgeId> = outer
-                .iter()
-                .chain(inner.iter().flatten())
-                .map(|u| u.edge)
-                .collect();
-            let nk = dst
-                .faces
-                .insert(Face::from_parts(outer, inner, plane, f.attributes.clone()));
-            for e in edges {
-                edge_faces.entry(e).or_default().push(nk);
-            }
-            match owner {
-                Some(o) => {
-                    view.face_owner.insert(nk, o);
-                }
-                None => {
-                    view.outside_faces.insert(nk);
-                }
-            }
-        }
-        for (e, list) in edge_faces {
-            let edge = &dst.edges[e];
-            let rebuilt = Edge::from_parts(edge.vertices(), list, edge.curve, edge.flags);
-            dst.edges[e] = rebuilt;
-        }
-
-        if depth < 64 {
-            let nested: Vec<_> = src
-                .instances
-                .iter()
-                .filter(|(k, i)| Some(*k) != skip && !i.hidden && self.layer_visible(i.layer))
-                .map(|(_, i)| (i.definition, *m * i.transform))
-                .collect();
-            for (d, t) in nested {
-                self.lay_in(view, d, &t, owner, depth + 1);
-            }
-        }
+        Some(p.plan)
     }
 }
 
@@ -368,9 +267,30 @@ mod tests {
 
     use super::*;
     use crate::document::DefinitionKind;
+    use crate::selection::Pickable;
+
+    /// The world points of every edge in `plan`'s copies owned by `owner`.
+    fn lines(plan: &ScenePlan, owner: Option<InstanceId>) -> Vec<[DVec3; 2]> {
+        plan.placements
+            .iter()
+            .filter(|p| p.owner == owner)
+            .flat_map(|p| {
+                let e = &plan.sources[p.source];
+                e.edge_ids()
+                    .filter_map(|x| e.edge_points(x))
+                    .map(|(a, b)| {
+                        [
+                            p.transform.transform_point3(a),
+                            p.transform.transform_point3(b),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
 
     #[test]
-    fn a_group_is_seen_at_its_placement_and_owned() {
+    fn a_group_is_placed_once_per_copy_and_held_once() {
         let mut doc = Document::new();
         let def = doc.create_definition("Box", DefinitionKind::Group);
         doc.context_entities_mut(Some(def))
@@ -392,24 +312,35 @@ mod tests {
         let i = doc
             .add_instance(None, def, DMat4::from_translation(DVec3::Z * 3.0), "")
             .unwrap();
-        let view = doc.snap_view(None).unwrap();
-        let e = &view.entities;
-        assert_eq!(e.edge_count(), 5);
-        assert_eq!(e.face_count(), 1);
-        // Loose geometry keeps its key and has no owner.
-        assert!(e.edge(loose).is_some());
-        assert_eq!(view.owner(Pickable::Edge(loose)), None);
-        // The group's corner is at its placement, and its face is owned.
-        assert!(e.find_vertex(DVec3::new(10.0, 10.0, 3.0)).is_some());
-        let f = e.face_ids().next().unwrap();
-        assert_eq!(view.owner(Pickable::Face(f)), Some(i));
-        assert!((e.face(f).unwrap().plane().origin().z - 3.0).abs() < 1e-12);
-        assert_eq!(view.owned_lines(i).len(), 4);
-        e.validate().unwrap();
+        let j = doc
+            .add_instance(None, def, DMat4::from_translation(DVec3::Z * 9.0), "")
+            .unwrap();
+        let plan = doc.scene_plan(None).unwrap();
+        // Loose geometry keeps its key.
+        assert!(plan.own.edge(loose).is_some());
+        assert_eq!(plan.own.edge_count(), 1);
+        // One source for both copies.
+        assert_eq!(plan.sources.len(), 1);
+        assert_eq!(plan.placements.len(), 2);
+        let mine = lines(&plan, Some(i));
+        assert_eq!(mine.len(), 4);
+        assert!(
+            mine.iter()
+                .flatten()
+                .any(|p| p.distance(DVec3::new(10.0, 10.0, 3.0)) < 1e-12)
+        );
+        assert!(
+            lines(&plan, Some(j))
+                .iter()
+                .flatten()
+                .all(|p| (p.z - 9.0).abs() < 1e-12)
+        );
+        assert!(!plan.incomplete);
+        let _ = Pickable::Edge(loose);
     }
 
     #[test]
-    fn inside_a_group_the_outside_is_seen_but_not_owned() {
+    fn inside_a_group_the_outside_is_placed_with_no_owner() {
         let mut doc = Document::new();
         let def = doc.create_definition("G", DefinitionKind::Group);
         doc.context_entities_mut(Some(def))
@@ -423,18 +354,13 @@ mod tests {
         let i = doc
             .add_instance(None, def, DMat4::from_translation(DVec3::Z * 10.0), "")
             .unwrap();
-        let view = doc.snap_view_in(&[i]).unwrap();
-        let e = &view.entities;
+        let plan = doc.scene_plan_in(&[i]).unwrap();
         // The group's own line, plus the root's line carried into the
-        // group's coordinates (10 mm down).
-        assert_eq!(e.edge_count(), 2);
-        let outside = e
-            .edge_ids()
-            .find(|x| view.is_outside(Pickable::Edge(*x)))
-            .unwrap();
-        let (a, _) = e.edge_points(outside).unwrap();
-        assert!((a.z + 10.0).abs() < 1e-12);
-        assert_eq!(view.owner(Pickable::Edge(outside)), None);
+        // group's coordinates (10 mm down), not the group again.
+        assert_eq!(plan.own.edge_count(), 1);
+        let outside = lines(&plan, None);
+        assert_eq!(outside.len(), 1);
+        assert!((outside[0][0].z + 10.0).abs() < 1e-12);
     }
 
     #[test]
@@ -461,12 +387,36 @@ mod tests {
         let mut l = doc.layer(off).unwrap().clone();
         l.visible = false;
         doc.set_layer(off, l).unwrap();
-        assert!(doc.needs_snap_view(None));
-        let view = doc.snap_view(None).unwrap();
+        let plan = doc.scene_plan(None).unwrap();
         // The hidden face is gone; its four (visible) edges stay; the stray
         // edge on the switched-off layer is gone.
-        assert_eq!(view.entities.face_count(), 0);
-        assert_eq!(view.entities.edge_count(), 4);
-        assert!(view.entities.edge(stray).is_none());
+        assert_eq!(plan.own.face_count(), 0);
+        assert_eq!(plan.own.edge_count(), 4);
+        assert!(plan.own.edge(stray).is_none());
+    }
+
+    #[test]
+    fn copies_of_copies_share_their_sources_and_stop_at_the_limit() {
+        // Each level holds two copies of the next: 2^21 copies at the bottom.
+        let mut doc = Document::new();
+        let defs: Vec<DefinitionId> = (0..21)
+            .map(|i| doc.create_definition(format!("L{i}"), DefinitionKind::Group))
+            .collect();
+        doc.context_entities_mut(Some(defs[20]))
+            .unwrap()
+            .add_line(DVec3::ZERO, DVec3::X)
+            .unwrap();
+        for w in defs.windows(2) {
+            for k in 0..2 {
+                let t = DMat4::from_translation(DVec3::Y * f64::from(k));
+                doc.add_instance(Some(w[0]), w[1], t, "").unwrap();
+            }
+        }
+        doc.add_instance(None, defs[0], DMat4::IDENTITY, "")
+            .unwrap();
+        let plan = doc.scene_plan(None).unwrap();
+        assert_eq!(plan.sources.len(), 21);
+        assert!(plan.incomplete);
+        assert_eq!(plan.placements.len(), MAX_PLACEMENTS);
     }
 }

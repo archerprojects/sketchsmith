@@ -1,4 +1,4 @@
-//! SketchSmith — Make Manifold tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Make Manifold tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Set Merge Distance and Delete Interior in Operation Inputs, then press
 //! Enter: Make Manifold runs on the selection's points, or on everything

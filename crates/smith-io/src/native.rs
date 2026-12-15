@@ -1,4 +1,4 @@
-//! SketchSmith — native file format | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — native file format | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The native file is a binary glTF 2.0 file (`.glb`) with two layers:
 //!
@@ -59,6 +59,18 @@
 //!   written only when something uses it.
 //! * `edge_flags` gains 8 (marked Sharp) and 16 (marked Smooth).
 //!
+//! **Vertex groups** (schema 18), per context: `vertex_groups`, the group
+//! names in the order they were made, and the ragged bufferView
+//! `vertex_weights`, per vertex its `group, weight` pairs as `u32`s (the
+//! group an index into `vertex_groups`, the weight an `f32`'s bits), each
+//! written only when used. Older files have none. With schema 19, the
+//! groups are listed in the panel's order, and `vertex_group_locks` holds a
+//! bool per group (its weights locked), written only when one is. The
+//! viewer layer carries
+//! them too, as Blender's glTF exporter writes point attributes (one
+//! `_name` FLOAT attribute per group, 0 for a point not in it), so MeshForge
+//! and SculptWerks read them from the file as it is.
+//!
 //! Older files open with no materials, no marks or styles, a 30° angle and
 //! in Edit mode.
 //!
@@ -90,6 +102,24 @@
 //! "edges_only" (written only when true)}`. Builds before it cannot read
 //! that kind and refuse the file; from it on, a recipe of a kind not known
 //! is dropped with a warning and its group opens as plain geometry.
+//!
+//! **Schema 20** adds an instance's `profile` (written only when set): the
+//! suite material profile the part uses, an index into the profiles of the
+//! file's `SUITE_shared` extension, carried through from the file it came
+//! from.
+//!
+//! **`SUITE_shared`** (SUITE_FORMAT v1.0, shared by the graphics suite's
+//! apps): listed in `extensionsUsed`, never in `extensionsRequired`, and
+//! written in the viewer layer and the plain glTF export whenever the model
+//! has something for it. Each mesh whose context has a locked vertex group
+//! lists them, `{"locked_groups": [name, …]}` (names as in the `_name`
+//! attributes, without the underscore); each node of a part with a profile
+//! holds `{"profile": index}`; the root holds the object the model was
+//! opened or imported with, unchanged (the material profiles,
+//! `default_profile` and any field SketchSmith does not know), or
+//! `{"version": 1}`. Opening reads the root back; the locks and profiles
+//! come from the model extension. A root `version` above 1 is flagged, so
+//! saving over the file asks first.
 //!
 //! **Bulk encodings** (all little-endian; every bufferView is 8-byte aligned):
 //! * `positions` — `f64` x, y, z per vertex.
@@ -240,7 +270,13 @@ use crate::glb;
 pub const EXTENSION: &str = "SKETCHSMITH_model";
 
 /// Schema version this build writes and fully understands.
-pub const SCHEMA: u32 = 17;
+pub const SCHEMA: u32 = 20;
+
+/// Name of the graphics suite's shared extension (SUITE_FORMAT §1).
+pub const SUITE: &str = "SUITE_shared";
+
+/// The `SUITE_shared` version this build knows.
+pub const SUITE_VERSION: u64 = 1;
 
 /// The camera as the canvas keeps it, plus the derived pose used for the
 /// glTF camera. Units are mm and radians, Z-up.
@@ -304,6 +340,9 @@ pub struct Opened {
     pub newer: bool,
     /// Messages for the user (unknown curve kinds…).
     pub warnings: Vec<String>,
+    /// Its `SUITE_shared` extension is a newer version than this build
+    /// knows: saving over it may drop what that version added.
+    pub suite_newer: bool,
 }
 
 // ----- extension JSON --------------------------------------------------------
@@ -1137,6 +1176,17 @@ struct ContextExt {
     /// Two `u32` per face: front and back paint, 0 none, else index + 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     face_paint: Option<u32>,
+    /// Vertex group names, in the order they were made (schema 18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vertex_groups: Vec<String>,
+    /// Per vertex, `group, weight` pairs of `u32`, the weight an `f32`'s
+    /// bits (schema 18); written only when a vertex is in a group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vertex_weights: Option<Ragged>,
+    /// Per vertex group, whether its weights are locked (schema 19);
+    /// written only when one is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vertex_group_locks: Vec<bool>,
     /// One byte per edge: 0 no style, else 1 + weight × 4 + pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edge_styles: Option<u32>,
@@ -1497,6 +1547,9 @@ struct InstanceExt {
     locked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     hidden: bool,
+    /// The suite material profile (schema 20).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1760,6 +1813,7 @@ fn context_ext(e: &EntitiesData, bin: &mut Bin, label: &str) -> Result<ContextEx
                 layer: i.layer,
                 locked: i.locked,
                 hidden: i.hidden,
+                profile: i.profile,
             })
             .collect(),
         guides: e
@@ -1782,6 +1836,18 @@ fn context_ext(e: &EntitiesData, bin: &mut Bin, label: &str) -> Result<ContextEx
             })
             .collect(),
         wraps: e.wraps.iter().map(WrapExt::from).collect(),
+        vertex_groups: e.vertex_groups.clone(),
+        vertex_group_locks: e.vertex_group_locks.clone(),
+        vertex_weights: if e.vertex_weights.is_empty() {
+            None
+        } else {
+            let lists: Vec<Vec<u32>> = e
+                .vertex_weights
+                .iter()
+                .map(|l| l.iter().flat_map(|(g, w)| [*g, w.to_bits()]).collect())
+                .collect();
+            bin.ragged(&lists, &format!("{label} vertex weights"))
+        },
         face_paint: face_paint
             .iter()
             .any(|p| *p != 0)
@@ -1834,6 +1900,8 @@ struct Viewer {
     /// The plain export form: each face once, double-sided, with the front's
     /// paint, else the back's; no edges.
     plain: bool,
+    /// A mesh or node holds `SUITE_shared`.
+    suite: bool,
 }
 
 /// Which glTF material a set of face triangles is drawn with.
@@ -1856,6 +1924,8 @@ struct Prim {
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     tris: Vec<u32>,
+    /// The vertex each point is, for its vertex group weights.
+    vertices: Vec<smith_model::VertexId>,
 }
 
 impl Viewer {
@@ -1910,6 +1980,20 @@ impl Viewer {
             gj::accessor::Type::Vec3,
             gj::accessor::ComponentType::F32,
             Some((serde_json::json!(lo), serde_json::json!(hi))),
+        )
+    }
+
+    fn scalars(&mut self, values: &[f32], name: &str) -> gj::Index<gj::Accessor> {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view = self
+            .bin
+            .view(&bytes, Some(gj::buffer::Target::ArrayBuffer), name);
+        self.accessor(
+            view,
+            values.len(),
+            gj::accessor::Type::Scalar,
+            gj::accessor::ComponentType::F32,
+            None,
         )
     }
 
@@ -2131,6 +2215,7 @@ impl Viewer {
                             let nv = if reversed { -nv } else { nv };
                             prim.points.push(f32x3(p));
                             prim.normals.push(f32x3(nv));
+                            prim.vertices.push(v);
                             if let Some(u) = &uvs {
                                 prim.uvs.push(u[ci]);
                             }
@@ -2166,6 +2251,34 @@ impl Viewer {
             if prim.uvs.len() == prim.points.len() && !prim.uvs.is_empty() {
                 let uv = self.vec2s(&prim.uvs, &format!("{name} face uvs"));
                 attributes.insert(Valid(gj::mesh::Semantic::TexCoords(0)), uv);
+            }
+            // Vertex groups as Blender's glTF exporter writes point
+            // attributes: `_name`, a weight per point, 0 where a point is
+            // not in the group; a group with no point here is left out.
+            if e.has_weights() {
+                for g in e.vertex_group_ids() {
+                    let Some(group) = e.vertex_group(g) else {
+                        continue;
+                    };
+                    let mut any = false;
+                    let weights: Vec<f32> = prim
+                        .vertices
+                        .iter()
+                        .map(|v| {
+                            let w = e.vertex(*v).and_then(|x| x.weight(g));
+                            any |= w.is_some();
+                            w.unwrap_or(0.0)
+                        })
+                        .collect();
+                    if any {
+                        let acc = self
+                            .scalars(&weights, &format!("{name} vertex group {}", group.name()));
+                        attributes.insert(
+                            Valid(gj::mesh::Semantic::Extras(group.name().to_owned())),
+                            acc,
+                        );
+                    }
+                }
             }
             let material = self.slot_material(slot);
             primitives.push(gj::mesh::Primitive {
@@ -2224,10 +2337,23 @@ impl Viewer {
             self.meshes.push(None);
             return;
         }
+        // The locked vertex groups, for the suite's apps (SUITE_FORMAT §3).
+        let locked: Vec<Value> = e
+            .vertex_group_ids()
+            .filter_map(|g| e.vertex_group(g))
+            .filter(|g| g.locked())
+            .map(|g| Value::from(g.name()))
+            .collect();
+        let extensions = (!locked.is_empty()).then(|| {
+            self.suite = true;
+            let mut others = serde_json::Map::new();
+            others.insert(SUITE.into(), serde_json::json!({ "locked_groups": locked }));
+            gj::extensions::mesh::Mesh { others }
+        });
         let index = gj::Index::push(
             &mut self.root.meshes,
             gj::Mesh {
-                extensions: None,
+                extensions,
                 extras: Default::default(),
                 name: Some(name.into()),
                 primitives,
@@ -2284,16 +2410,63 @@ impl Viewer {
             let name = (!inst.name.is_empty())
                 .then(|| inst.name.clone())
                 .or_else(|| doc.definition(inst.definition).map(|d| d.name.clone()));
+            // The part's profile, for the suite's apps (SUITE_FORMAT §2).
+            let extensions = inst.profile.map(|p| {
+                self.suite = true;
+                let mut others = serde_json::Map::new();
+                others.insert(SUITE.into(), serde_json::json!({ "profile": p }));
+                gj::extensions::scene::Node { others }
+            });
             out.push(self.node(gj::Node {
                 children: (!children.is_empty()).then_some(children),
                 matrix: Some(inst.transform.to_cols_array().map(|v| v as f32)),
                 mesh,
                 name,
+                extensions,
                 ..empty_node()
             }));
         }
         out
     }
+}
+
+/// Adds the `SUITE_shared` root (SUITE_FORMAT §1, §4) when the model
+/// carries one from its file, or a mesh or node of the viewer layer holds
+/// the extension: the carried object unchanged (with `version` 1 when it
+/// has none), else `{"version": 1}`. Listed in `extensionsUsed` only.
+fn suite_root(viewer: &mut Viewer, doc: &Document) {
+    let carried = doc
+        .suite_shared()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .filter(Value::is_object);
+    if carried.is_none() && !viewer.suite {
+        return;
+    }
+    let mut root = carried.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    if let Some(o) = root.as_object_mut() {
+        o.entry("version").or_insert_with(|| SUITE_VERSION.into());
+    }
+    viewer
+        .root
+        .extensions
+        .get_or_insert_with(Default::default)
+        .others
+        .insert(SUITE.into(), root);
+    viewer.root.extensions_used.push(SUITE.into());
+}
+
+/// A glTF's `SUITE_shared` root (`ext`), as text to carry through, and
+/// whether its `version` is newer than this build knows.
+pub(crate) fn suite_of(ext: Option<&Value>) -> (Option<String>, bool) {
+    let Some(ext) = ext.filter(|e| e.is_object()) else {
+        return (None, false);
+    };
+    let version = ext.get("version").and_then(Value::as_u64);
+    let newer = version.is_some_and(|v| v > SUITE_VERSION);
+    // `{"version": 1}` alone is what a save writes for locks or profiles of
+    // its own: nothing to carry.
+    let bare = version == Some(SUITE_VERSION) && ext.as_object().is_some_and(|o| o.len() == 1);
+    ((!bare).then(|| ext.to_string()), newer)
 }
 
 fn empty_node() -> gj::Node {
@@ -2443,6 +2616,7 @@ fn viewer_start(
         materials: Vec::new(),
         slots: BTreeMap::new(),
         plain: image_uri.is_some(),
+        suite: false,
     };
 
     // Images: each imported image once, shared by both layers.
@@ -2678,6 +2852,7 @@ pub fn write_parts(
     others.insert(EXTENSION.into(), serde_json::to_value(ext)?);
     viewer.root.extensions = Some(gj::extensions::root::Root { others });
     viewer.root.extensions_used.push(EXTENSION.into());
+    suite_root(&mut viewer, doc);
 
     let Viewer { mut root, bin, .. } = viewer;
     if !bin.data.is_empty() {
@@ -2766,6 +2941,7 @@ pub(crate) fn plain_gltf(
         nodes: vec![top],
     });
     viewer.root.scene = Some(gj::Index::new(0));
+    suite_root(&mut viewer, doc);
 
     let Viewer { mut root, bin, .. } = viewer;
     if !bin.data.is_empty() {
@@ -3104,7 +3280,29 @@ fn read_context(
         }
     }
 
+    // Vertex groups (schema 18): pairs of group index and weight bits.
+    let vertex_weights = match c.vertex_weights {
+        None => Vec::new(),
+        Some(r) => views
+            .ragged(Some(r), nv, "vertex weights")?
+            .into_iter()
+            .map(|l| {
+                if l.len() % 2 != 0 {
+                    return Err(IoError::Damaged("vertex weights are not in pairs".into()));
+                }
+                Ok(l.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[g, w]| (*g, f32::from_bits(*w)))
+                    .collect())
+            })
+            .collect::<Result<_, IoError>>()?,
+    };
+
     Ok(EntitiesData {
+        vertex_groups: c.vertex_groups,
+        vertex_group_locks: c.vertex_group_locks,
+        vertex_weights,
         positions: positions
             .as_chunks::<3>()
             .0
@@ -3125,6 +3323,7 @@ fn read_context(
                 layer: i.layer,
                 locked: i.locked,
                 hidden: i.hidden,
+                profile: i.profile,
             })
             .collect(),
         guides,
@@ -3142,6 +3341,7 @@ fn read_context(
 pub fn read_glb(bytes: &[u8]) -> Result<Opened, IoError> {
     let (json, bin) = glb::read(bytes)?;
     let mut root: Value = serde_json::from_slice(json)?;
+    let (suite_shared, suite_newer) = suite_of(root.get("extensions").and_then(|e| e.get(SUITE)));
     let Some(ext) = root
         .get_mut("extensions")
         .and_then(|e| e.get_mut(EXTENSION))
@@ -3253,6 +3453,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Opened, IoError> {
                 section: s.section,
             })
             .collect(),
+        suite_shared,
         layers: ext
             .document
             .layers
@@ -3298,6 +3499,7 @@ pub fn read_glb(bytes: &[u8]) -> Result<Opened, IoError> {
         },
         newer,
         warnings,
+        suite_newer,
     })
 }
 

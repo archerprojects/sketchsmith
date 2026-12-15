@@ -1,5 +1,5 @@
 # SketchSmith — smith-infer crate manifest
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 
 [package]
 name = "smith-infer"
@@ -17,6 +17,9 @@ smith-geom.workspace = true
 smith-model.workspace = true
 smith-ops.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+smith-io.workspace = true
 
 [lints]
 workspace = true

@@ -1,4 +1,4 @@
-//! SketchSmith — Bevel | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Bevel | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Bevels straight edges between two flat faces. Width is how far the
 //! bevel cuts back along each face from the edge; Segments 1 makes a flat

@@ -1,4 +1,4 @@
-//! SketchSmith — Sweep and Revolve | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Sweep and Revolve | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Sweep carries a profile along a path, replacing Follow Me.
 //!

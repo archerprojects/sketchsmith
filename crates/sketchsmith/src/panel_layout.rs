@@ -1,4 +1,4 @@
-//! SketchSmith — Geometry panel layout | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Geometry panel layout | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The customisable arrangement of the Geometry panel:
 //! which groups exist, their order, the buttons in each and their order, the
@@ -64,6 +64,19 @@ impl PanelLayout {
     /// are added to their default group (re-created at the end if the user's
     /// layout has no group of that title).
     pub fn reconcile(&mut self, defaults: &[DefaultGroup<'_>]) {
+        // Tools renamed since a layout was saved (1.3.0).
+        for t in self
+            .groups
+            .iter_mut()
+            .flat_map(|g| g.tools.iter_mut())
+            .chain(self.hidden.iter_mut())
+        {
+            match t.as_str() {
+                "Select" => *t = "Tweak".to_owned(),
+                "Select by Type" => *t = "Select by Condition".to_owned(),
+                _ => {}
+            }
+        }
         let known = |name: &str| defaults.iter().any(|(_, tools)| tools.contains(&name));
         let mut seen: Vec<String> = Vec::new();
         for g in &mut self.groups {

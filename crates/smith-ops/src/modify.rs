@@ -1,4 +1,4 @@
-//! SketchSmith — modify operations | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — modify operations | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Extrude** ([`extrude`]) moves a flat face along its normal and
 //! builds the solid between, as SketchUp does:
@@ -461,6 +461,20 @@ pub type InstanceBoxes = BTreeMap<InstanceId, [DVec3; 8]>;
 /// context's coordinates, for previewing them while they move.
 pub type InstanceLines = BTreeMap<InstanceId, Vec<[DVec3; 2]>>;
 
+/// Where a tool finds the edges of a group or component it previews, as end
+/// points in the context's coordinates: worked out when asked, so a model of
+/// many copies does not hold them all.
+pub trait LinesOf {
+    /// The edges of group `owner`.
+    fn lines_of(&self, owner: InstanceId) -> Vec<[DVec3; 2]>;
+}
+
+impl LinesOf for InstanceLines {
+    fn lines_of(&self, owner: InstanceId) -> Vec<[DVec3; 2]> {
+        self.get(&owner).cloned().unwrap_or_default()
+    }
+}
+
 /// The points that bound `items`: their edges' ends and their groups' and
 /// components' box corners.
 fn item_points(entities: &Entities, items: &[Pickable], boxes: &InstanceBoxes) -> Vec<DVec3> {
@@ -692,6 +706,26 @@ pub enum Transform {
 }
 
 impl Transform {
+    /// The same turn, scale or mirror about point `c` instead (a rotation's
+    /// axis point, a scale's fixed point, a mirror plane's point). A matrix
+    /// is left as it is.
+    pub fn about(self, c: DVec3) -> Self {
+        match self {
+            Transform::Rotate { axis, angle, .. } => Transform::Rotate {
+                center: c,
+                axis,
+                angle,
+            },
+            Transform::Scale { factors, axes, .. } => Transform::Scale {
+                center: c,
+                factors,
+                axes,
+            },
+            Transform::Mirror { normal, .. } => Transform::Mirror { point: c, normal },
+            other => other,
+        }
+    }
+
     /// The transform taken `step` times (a fraction for `/N` arrays).
     pub fn matrix(&self, step: f64) -> DMat4 {
         match *self {
@@ -767,6 +801,77 @@ impl Transform {
         }
         Ok(())
     }
+}
+
+/// Individual Origins: `transform` applied to each piece
+/// of `items` about its own centre: each group or component about its
+/// origin, each connected piece of loose geometry (edges and faces sharing
+/// points) about the average of its points. Otherwise as
+/// [`transform_items`].
+///
+/// # Errors
+/// As [`transform_items`].
+pub fn transform_each(
+    entities: &mut Entities,
+    items: &[Pickable],
+    transform: &Transform,
+    copy: bool,
+    copies: u32,
+    divide: bool,
+) -> Result<(), ModelError> {
+    // Groups and components: each about its origin.
+    let mut pieces: Vec<(Vec<Pickable>, DVec3)> = item_instances(entities, items)
+        .into_iter()
+        .filter_map(|i| {
+            entities
+                .instance(i)
+                .map(|x| (vec![Pickable::Instance(i)], x.transform.w_axis.truncate()))
+        })
+        .collect();
+    // Loose geometry: joined through shared points.
+    let loose: Vec<Pickable> = items
+        .iter()
+        .copied()
+        .filter(|p| !matches!(p, Pickable::Instance(_) | Pickable::Guide(_)))
+        .collect();
+    let mut left: Vec<Pickable> = loose;
+    while let Some(first) = left.pop() {
+        let mut piece = vec![first];
+        let mut points: HashSet<VertexId> = item_vertices(entities, &piece).into_iter().collect();
+        loop {
+            let (joined, rest): (Vec<Pickable>, Vec<Pickable>) = left.into_iter().partition(|p| {
+                item_vertices(entities, &[*p])
+                    .iter()
+                    .any(|v| points.contains(v))
+            });
+            left = rest;
+            if joined.is_empty() {
+                break;
+            }
+            for p in &joined {
+                points.extend(item_vertices(entities, &[*p]));
+            }
+            piece.extend(joined);
+        }
+        let n = points.len().max(1) as f64;
+        let centre = points
+            .iter()
+            .filter_map(|v| entities.vertex(*v).map(smith_model::Vertex::position))
+            .fold(DVec3::ZERO, |a, p| a + p)
+            / n;
+        pieces.push((piece, centre));
+    }
+    for (piece, centre) in pieces {
+        transform_items(
+            entities,
+            &piece,
+            &transform.about(centre),
+            copy,
+            copies,
+            divide,
+        )?;
+    }
+    Ok(())
 }
 
 /// Rotates, scales or mirrors `items`, or copies them (`copies` copies, each
@@ -883,6 +988,46 @@ pub fn solid_volume(entities: &Entities) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn individual_origins_scale_each_piece_about_its_own_centre() {
+        let mut e = Entities::new();
+        for x0 in [0.0, 100.0] {
+            e.add_polyline(
+                &[
+                    DVec3::new(x0, 0.0, 0.0),
+                    DVec3::new(x0 + 10.0, 0.0, 0.0),
+                    DVec3::new(x0 + 10.0, 10.0, 0.0),
+                    DVec3::new(x0, 10.0, 0.0),
+                ],
+                true,
+            )
+            .unwrap();
+        }
+        let items: Vec<Pickable> = e.face_ids().map(Pickable::Face).collect();
+        let t = Transform::Scale {
+            center: DVec3::ZERO,
+            factors: DVec3::new(2.0, 2.0, 1.0),
+            axes: DMat3::IDENTITY,
+        };
+        transform_each(&mut e, &items, &t, false, 1, false).unwrap();
+        // Each square doubled about its own centre: (5, 5) and (105, 5).
+        assert!(e.find_vertex(DVec3::new(-5.0, -5.0, 0.0)).is_some());
+        assert!(e.find_vertex(DVec3::new(15.0, 15.0, 0.0)).is_some());
+        assert!(e.find_vertex(DVec3::new(95.0, -5.0, 0.0)).is_some());
+        assert!(e.find_vertex(DVec3::new(115.0, 15.0, 0.0)).is_some());
+        assert_eq!(e.face_count(), 2);
+        // About moves a turn's centre and leaves a matrix alone.
+        let r = Transform::Rotate {
+            center: DVec3::ZERO,
+            axis: DVec3::Z,
+            angle: 1.0,
+        };
+        assert!(
+            matches!(r.about(DVec3::X), Transform::Rotate { center, .. } if center == DVec3::X)
+        );
+    }
+
     use smith_geom::DVec3;
 
     use super::*;
@@ -936,6 +1081,48 @@ mod tests {
             .sum()
     }
 
+    #[test]
+    fn an_extrusion_carries_the_base_weights_up() {
+        let mut doc = smith_model::Document::new();
+        let g = doc
+            .transaction("setup", |d| {
+                let e = d.root_mut();
+                e.add_polyline(
+                    &[
+                        DVec3::ZERO,
+                        DVec3::X * 10.0,
+                        DVec3::new(10.0, 10.0, 0.0),
+                        DVec3::Y * 10.0,
+                    ],
+                    true,
+                )?;
+                let g = e.add_vertex_group("Base");
+                let a = e.find_vertex(DVec3::ZERO).ok_or(ModelError::NoSuchEntity)?;
+                let rest: Vec<_> = e.vertex_ids().filter(|v| *v != a).collect();
+                e.assign_to_vertex_group(g, &[a], 1.0);
+                e.assign_to_vertex_group(g, &rest, 0.25);
+                Ok(g)
+            })
+            .unwrap();
+        let face = doc.root().face_ids().next().unwrap();
+        doc.transaction("Extrude", |d| extrude(d.root_mut(), face, 10.0, false))
+            .unwrap();
+        let e = doc.root();
+        assert_eq!(e.vertex_count(), 8);
+        // Every corner, the 4 at the base and the 4 moved up, is weighted:
+        // the corner over (0, 0) as (0, 0) is, the others at 0.25.
+        for v in e.vertex_ids() {
+            let x = e.vertex(v).unwrap();
+            let p = x.position();
+            let want = if p.x.abs() < 1e-9 && p.y.abs() < 1e-9 {
+                1.0
+            } else {
+                0.25
+            };
+            let w = x.weight(g).unwrap_or(-1.0);
+            assert!((w - want).abs() < 1e-6, "{p:?}: {w}");
+        }
+    }
     #[test]
     fn a_lone_selected_vertex_moves_and_its_edges_stretch() {
         let mut e = Entities::new();

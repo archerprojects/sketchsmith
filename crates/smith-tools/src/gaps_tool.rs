@@ -1,4 +1,4 @@
-//! SketchSmith — Close Gaps tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Close Gaps tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Set Gap, Join Split Edges and Angle in Operation Inputs, then press
 //! Enter: Close Gaps runs on the selection's points, or on everything in

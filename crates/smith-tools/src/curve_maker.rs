@@ -1,4 +1,4 @@
-//! SketchSmith — Curve Maker tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Curve Maker tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Makes a helix, conical helix or flat spiral as a true curve
 //! (`smith_geom::curve::Helix`), ready as a Sweep path for coils, springs and

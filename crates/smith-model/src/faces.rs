@@ -1,4 +1,4 @@
-//! SketchSmith — face finding and creation | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — face finding and creation | v1.1.0 | Tuesday 15 December 2026
 //!
 //! When an edge is added, every plane it shares with a neighbouring edge is
 //! examined. In each plane the smallest closed loop on each side of the edge is

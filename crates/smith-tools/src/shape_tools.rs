@@ -1,4 +1,4 @@
-//! SketchSmith — Offset (Inset), Divide, Loop Cut, Knife, Slide and Dissolve tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Offset (Inset), Divide, Loop Cut, Knife, Slide and Dissolve tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Neither pauses: the last operation stays adjustable in Operation Inputs
 //! until the next one starts.

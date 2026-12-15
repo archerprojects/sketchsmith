@@ -1,4 +1,4 @@
-//! SketchSmith — Rotate, Scale and Mirror tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Rotate, Scale and Mirror tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! All three work on the selection; with nothing selected, the first click
 //! takes the edge or face under the cursor. None pauses after an operation:
@@ -29,10 +29,13 @@
 //! Proportions), a face grip its one axis, each with the opposite grip
 //! staying put (the box's centre with Around Centre).
 //!
-//! **Around Centre** (Operation Inputs, all three tools): the operation
-//! works about the centre of the items' bounding box instead of the Pivot or
-//! the point clicked. Switching it after the operation does the operation
-//! again about the other point, as one undo step.
+//! **The Pivot Point setting** (the app hands it over
+//! through `use_pivot` and `use_pivot_mode`) decides what the three tools
+//! work about: Point Clicked (SketchSmith's default: the centre is clicked,
+//! as SketchUp's); Bounding Box Center (the items' box centre; was Around
+//! Centre); Median Point, Active Element and 3D Cursor (a point the app
+//! gives, as the Pivot below); Individual Origins (each piece about its own
+//! centre, `smith_ops::modify::transform_each`).
 //!
 //! **Pivot Active.** While it is on, Rotate turns about the Pivot (the first
 //! click starts the angle; the axis is the normal of a face clicked, else
@@ -95,10 +98,13 @@ struct Common {
     done: Option<Transform>,
     /// Operation Inputs shows `done`.
     shown: bool,
-    /// Around Centre (Operation Inputs): the operation turns, scales or
-    /// mirrors about the centre of the items' bounding box instead of the
-    /// Pivot (or the point clicked).
+    /// Bounding Box Center (the Pivot Point setting; was Around Centre):
+    /// the operation turns, scales or mirrors about the centre of the
+    /// items' bounding box instead of the Pivot (or the point clicked).
     around_centre: bool,
+    /// Individual Origins (the Pivot Point setting): each piece about its
+    /// own centre.
+    each: bool,
     /// The Pivot or clicked point the operation would use, kept so Around
     /// can be switched after the operation.
     picked: Option<DVec3>,
@@ -161,10 +167,6 @@ impl Common {
         }
     }
 
-    fn around_field(&self) -> Field {
-        Field::switch("Around Centre", self.around_centre, true)
-    }
-
     fn shown_done(&self) -> Option<Transform> {
         self.done.filter(|_| self.shown)
     }
@@ -189,6 +191,7 @@ impl Common {
             copy: self.copy,
             copies: self.copies.max(1),
             divide: self.divide,
+            each: self.each,
         }
     }
 
@@ -346,6 +349,11 @@ impl Tool for RotateTool {
         self.pivot = pivot;
     }
 
+    fn use_pivot_mode(&mut self, bounding: bool, each: bool) {
+        self.c.around_centre = bounding;
+        self.c.each = each;
+    }
+
     fn use_selection(&mut self, items: &[Pickable]) {
         self.c.items = items.to_vec();
     }
@@ -486,7 +494,6 @@ impl Tool for RotateTool {
         let editable = live || self.c.shown_done().is_some();
         let mut f = vec![Field::number("Angle", angle.map(f64::to_degrees), editable)];
         f.extend(self.c.copy_fields(editable));
-        f.push(self.c.around_field());
         f
     }
 
@@ -716,6 +723,12 @@ impl Tool for ScaleTool {
         self.base = None;
     }
 
+    fn use_pivot_mode(&mut self, bounding: bool, each: bool) {
+        self.c.around_centre = bounding;
+        self.c.each = each;
+        self.base = None;
+    }
+
     fn use_selection(&mut self, items: &[Pickable]) {
         self.c.items = items.to_vec();
     }
@@ -855,7 +868,6 @@ impl Tool for ScaleTool {
                 Field::length("Y", None, false, false),
                 Field::length("Z", None, false, false),
                 Field::switch("Lock Proportions", self.lock, true),
-                self.c.around_field(),
             ];
         };
         let f = self.live().map_or_else(|| self.factors(), |(f, _)| f);
@@ -865,7 +877,6 @@ impl Tool for ScaleTool {
             Field::length("Y", Some(size.y * f.y), live, size.y > 1e-9),
             Field::length("Z", Some(size.z * f.z), live, size.z > 1e-9),
             Field::switch("Lock Proportions", self.lock, true),
-            self.c.around_field(),
         ]
     }
 
@@ -939,6 +950,11 @@ impl Tool for MirrorTool {
 
     fn use_pivot(&mut self, pivot: Option<DVec3>) {
         self.pivot = pivot;
+    }
+
+    fn use_pivot_mode(&mut self, bounding: bool, each: bool) {
+        self.c.around_centre = bounding;
+        self.c.each = each;
     }
 
     fn use_selection(&mut self, items: &[Pickable]) {
@@ -1061,7 +1077,6 @@ impl Tool for MirrorTool {
             Field::switch("Z", self.axis == 2, true),
             Field::switch("3 Points", self.three_points, true),
             Field::switch("Copy", self.c.copy, true),
-            self.c.around_field(),
         ]
     }
 

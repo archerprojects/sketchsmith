@@ -1,4 +1,4 @@
-//! SketchSmith — SKP object records | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — SKP object records | v1.1.0 | Tuesday 15 December 2026
 //!
 //! One reader per class the 2013–2020 stream holds. Each reads exactly the
 //! bytes its record takes, so the walk stays aligned for the objects after

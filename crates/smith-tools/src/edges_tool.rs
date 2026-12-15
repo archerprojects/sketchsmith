@@ -1,4 +1,4 @@
-//! SketchSmith — Extrude Edges along Path tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Extrude Edges along Path tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Bare edges carried along a path, making a surface (no caps). Set the
 //! counts in Operation Inputs first, and they set the picks: Paths (1 or

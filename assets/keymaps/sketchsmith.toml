@@ -1,5 +1,5 @@
 # SketchSmith — SketchSmith keymap preset
-# Version 1.0.0 (initial release) — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 #
 # The default. Ctrl switches on (and selects); Shift switches off; Alt moves
 # and reshapes geometry; a single key makes or removes geometry, on its first
@@ -8,8 +8,9 @@
 # Tab for measuring, guides, labels, sections and the Present tools. Space
 # released alone is Select; Tab released alone switches Edit / Present. A lone
 # Ctrl tap stays the drawing tools' own switch (copy, in Move and Rotate). Navigation is the mouse (middle drag
-# orbits, Shift + middle drag pans, the wheel zooms); on a touchpad, Alt+O,
-# Alt+P and Alt+Z pick the Orbit, Pan and Zoom tools. No command sits on a
+# orbits, Shift + middle drag or middle + right drag pans, the wheel zooms); on a touchpad, a
+# two-finger drag zooms, with Shift it orbits and with Ctrl it pans (as Shift and Ctrl + wheel
+# do). The Orbit, Pan and Zoom tools have no key. No command sits on a
 # bare digit: digits are typed values.
 #
 # Built in and never changed: changing a key in Preferences → Keys copies
@@ -18,9 +19,6 @@
 name = "SketchSmith"
 
 [keys]
-orbit_tool = "Alt+O"
-pan_tool = "Alt+P"
-zoom_tool = "Alt+Z"
 zoom_extents = "Home"
 perspective = "Alt+V"
 parallel = "Alt+A"
@@ -35,9 +33,12 @@ toggle_mode = "Tab"
 axes_tool = "Tab+A"
 reset_axes = "Tab+R"
 view_pie = "`"
+pivot_pie = "."
+snap_pie = "Tab+U"
 undo = "Ctrl+Z"
 redo = "Ctrl+Shift+Z"
 adjust_last = "F9"
+command_search = "F3"
 line_tool = "L"
 rectangle_tool = "R"
 rotated_rectangle_tool = "W"

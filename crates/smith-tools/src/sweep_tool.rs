@@ -1,4 +1,4 @@
-//! SketchSmith — Extrude along Path and Revolve tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Extrude along Path and Revolve tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Extrude along Path:** click the profile face and the path, in either order; or click the
 //! path and type a tube: `2r` (round, radius 2), `24s` (its sides, set

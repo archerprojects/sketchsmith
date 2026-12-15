@@ -1,4 +1,4 @@
-//! SketchSmith — 3MF reading | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — 3MF reading | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A core 3MF package, as slicers and our own export write it: a zip
 //! holding `_rels/.rels`, which names the model part (`3D/3dmodel.model`
@@ -30,7 +30,7 @@ use std::path::Path;
 use glam::{DMat4, DVec3, DVec4};
 use smith_model::Material;
 
-use super::{ImportGroup, ImportOptions, Imported, Polygon};
+use super::{ImportGroup, ImportOptions, Imported, MAX_COPIES, Polygon};
 use crate::error::IoError;
 use crate::xml::{Element, parse, text_of};
 
@@ -78,6 +78,9 @@ pub(super) fn read_3mf(path: &Path, options: &ImportOptions) -> Result<Imported,
     };
     let mut reader = Reader::new(model, k);
     let groups = reader.build(&stem)?;
+    if reader.visits > MAX_COPIES {
+        return Err(super::too_many_copies());
+    }
     let groups = if options.separate_shells {
         groups.into_iter().flat_map(super::separate).collect()
     } else {
@@ -90,6 +93,7 @@ pub(super) fn read_3mf(path: &Path, options: &ImportOptions) -> Result<Imported,
         merge_coplanar: options.merge_coplanar,
         soften: options.soften,
         materials: reader.materials,
+        too_deep: reader.too_deep,
         ..Imported::default()
     })
 }
@@ -170,6 +174,10 @@ struct Reader<'a> {
     component_index: HashMap<&'a str, usize>,
     /// The build's items: object id and transform.
     items: Vec<(&'a str, Option<&'a str>)>,
+    /// Objects deeper than the nesting limit, skipped.
+    too_deep: usize,
+    /// Objects walked so far, against [`MAX_COPIES`].
+    visits: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -244,6 +252,8 @@ impl<'a> Reader<'a> {
             components: Vec::new(),
             component_index: HashMap::new(),
             items,
+            too_deep: 0,
+            visits: 0,
         }
     }
 
@@ -320,6 +330,11 @@ impl<'a> Reader<'a> {
             return g;
         };
         if depth > MAX_DEPTH {
+            self.too_deep += 1;
+            return g;
+        }
+        self.visits += 1;
+        if self.visits > MAX_COPIES {
             return g;
         }
         if let Some(mesh) = object.child("mesh") {
@@ -419,10 +434,16 @@ impl<'a> Reader<'a> {
 struct ZipEntry {
     name: String,
     method: u16,
+    /// The CRC-32 of its contents.
+    crc: u32,
     compressed: u64,
     size: u64,
     local: u64,
 }
+
+/// The largest package part read (unpacked): a part declaring more is
+/// refused before anything is set aside for it.
+const MAX_PART: u64 = 2 * 1024 * 1024 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
@@ -455,6 +476,7 @@ fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, IoError> {
         let field = |o: usize| u32_at(bytes, at + o).ok_or_else(not_zip);
         let short = |o: usize| u16_at(bytes, at + o).ok_or_else(not_zip);
         let method = short(10)?;
+        let crc = field(16)?;
         let compressed = field(20)?;
         let size = field(24)?;
         let name_len = usize::from(short(28)?);
@@ -471,6 +493,7 @@ fn zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, IoError> {
         out.push(ZipEntry {
             name,
             method,
+            crc,
             compressed: u64::from(compressed),
             size: u64::from(size),
             local: u64::from(local),
@@ -491,26 +514,113 @@ fn zip_read(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, IoError> {
     let extra_len = usize::from(u16_at(bytes, at + 28).ok_or_else(damaged)?);
     let start = at + 30 + name_len + extra_len;
     let len = usize::try_from(entry.compressed).map_err(|_| damaged())?;
-    let data = bytes.get(start..start + len).ok_or_else(damaged)?;
-    match entry.method {
-        0 => Ok(data.to_vec()),
+    let data = bytes
+        .get(start..start.checked_add(len).ok_or_else(damaged)?)
+        .ok_or_else(damaged)?;
+    if entry.size > MAX_PART {
+        return Err(IoError::Limit(format!(
+            "the package part {} is over 2 GiB unpacked, too large to import",
+            entry.name
+        )));
+    }
+    let size = usize::try_from(entry.size).map_err(|_| damaged())?;
+    let out = match entry.method {
+        0 => data.to_vec(),
         8 => {
-            let mut out = Vec::with_capacity(usize::try_from(entry.size).unwrap_or(0));
+            // Unpacked no further than the size it declares (plus one byte,
+            // to tell a part that runs over).
+            let mut out = Vec::with_capacity(size);
             flate2::read::DeflateDecoder::new(data)
+                .take(entry.size + 1)
                 .read_to_end(&mut out)
                 .map_err(|_| damaged())?;
-            Ok(out)
+            out
         }
-        m => Err(IoError::Damaged(format!(
-            "the package part {} uses compression {m}, which is not read",
+        m => {
+            return Err(IoError::Damaged(format!(
+                "the package part {} uses compression {m}, which is not read",
+                entry.name
+            )));
+        }
+    };
+    if out.len() != size || crc32fast::hash(&out) != entry.crc {
+        return Err(IoError::Damaged(format!(
+            "the package part {} does not match its recorded size or checksum",
             entry.name
-        ))),
+        )));
     }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn package() -> Vec<u8> {
+        let mut z = crate::export::zip::ZipWriter::default();
+        z.add("3D/3dmodel.model", b"<model unit=\"millimeter\"/>")
+            .unwrap();
+        z.finish().unwrap()
+    }
+
+    #[test]
+    fn a_part_matching_its_record_is_read() {
+        let bytes = package();
+        let e = &zip_entries(&bytes).unwrap()[0];
+        assert_eq!(
+            zip_read(&bytes, e).unwrap(),
+            b"<model unit=\"millimeter\"/>"
+        );
+    }
+
+    #[test]
+    fn a_part_not_matching_its_size_or_checksum_is_refused() {
+        let bytes = package();
+        let e = zip_entries(&bytes).unwrap().remove(0);
+        let wrong_crc = ZipEntry {
+            crc: e.crc ^ 1,
+            ..e.clone()
+        };
+        assert!(matches!(
+            zip_read(&bytes, &wrong_crc),
+            Err(IoError::Damaged(_))
+        ));
+        let longer = ZipEntry {
+            size: e.size + 10,
+            ..e.clone()
+        };
+        assert!(matches!(
+            zip_read(&bytes, &longer),
+            Err(IoError::Damaged(_))
+        ));
+        let shorter = ZipEntry {
+            size: e.size - 1,
+            ..e.clone()
+        };
+        assert!(matches!(
+            zip_read(&bytes, &shorter),
+            Err(IoError::Damaged(_))
+        ));
+    }
+
+    #[test]
+    fn a_part_declaring_over_2_gib_is_refused_before_unpacking() {
+        let bytes = package();
+        let e = zip_entries(&bytes).unwrap().remove(0);
+        let huge = ZipEntry {
+            size: MAX_PART + 1,
+            ..e
+        };
+        assert!(matches!(zip_read(&bytes, &huge), Err(IoError::Limit(_))));
+    }
+
+    #[test]
+    fn a_package_cut_short_is_refused() {
+        let bytes = package();
+        let e = zip_entries(&bytes).unwrap().remove(0);
+        let cut = &bytes[..usize::try_from(e.local).unwrap() + 40];
+        assert!(zip_read(cut, &e).is_err());
+    }
 
     #[test]
     fn transforms_read_as_rows() {

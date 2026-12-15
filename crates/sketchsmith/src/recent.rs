@@ -1,4 +1,4 @@
-//! SketchSmith — recent files | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — recent files | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The File → Open Recent list: the last [`MAX`] files opened or saved,
 //! newest first, kept in `recent.toml` in the state folder (it is history, not

@@ -1,4 +1,4 @@
-//! SketchSmith — autosave and crash recovery | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — autosave and crash recovery | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Unsaved work is copied to the XDG state folder at a set interval, so a crash loses at most that interval's work.
 //!
@@ -84,6 +84,9 @@ pub struct Autosave {
     lock: Option<File>,
     /// Whether this session's copy exists on disk.
     written: bool,
+    /// A crashed session's copy now open as this session's work: kept until
+    /// this session's own copy is written, or the work is saved or discarded.
+    adopted: Option<Recovery>,
 }
 
 impl Autosave {
@@ -111,6 +114,7 @@ impl Autosave {
             id,
             lock,
             written: false,
+            adopted: None,
         }
     }
 
@@ -146,6 +150,9 @@ impl Autosave {
             Ok(()) => {
                 self.written = true;
                 log::info!("autosaved to {}", model.display());
+                if let Some(r) = self.adopted.take() {
+                    self.forget(&r);
+                }
                 true
             }
             Err(e) => {
@@ -155,8 +162,20 @@ impl Autosave {
         }
     }
 
-    /// Removes this session's copy (the work was saved, discarded or replaced).
+    /// Takes on `r`, a crashed session's copy just opened as this session's
+    /// work: it stays on disk until this session's own copy is written, or the
+    /// work is saved or discarded ([`Self::clear`]), so the work always has a
+    /// copy.
+    pub fn adopt(&mut self, r: Recovery) {
+        self.adopted = Some(r);
+    }
+
+    /// Removes this session's copy (the work was saved, discarded or replaced),
+    /// and an adopted crashed session's copy with it.
     pub fn clear(&mut self) {
+        if let Some(r) = self.adopted.take() {
+            self.forget(&r);
+        }
         if self.written {
             let _ = fs::remove_file(self.file(&self.id, "glb"));
             let _ = fs::remove_file(self.file(&self.id, "toml"));
@@ -279,6 +298,56 @@ mod tests {
         assert_eq!(opened.file.document.to_data(), model().to_data());
         b.forget(&found[0]);
         assert!(b.crashed().is_empty());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn an_adopted_copy_stays_until_a_new_copy_is_written() {
+        let dir = temp("autosave-adopt");
+        let mut a = Autosave::start(&dir);
+        assert!(a.write(&model(), None, None, false, None));
+        drop(a.lock.take()); // a crash
+        // The next session cannot write its own copy (no lock): the old one stays.
+        // Session ids are by the millisecond: start each in its own.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut b = Autosave::start(&dir);
+        let r = b.crashed().remove(0);
+        drop(b.lock.take());
+        b.adopt(r.clone());
+        assert!(!b.write(&model(), None, None, false, None));
+        drop(b); // a second crash before anything was written
+        // Session ids are by the millisecond: start each in its own.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let c = Autosave::start(&dir);
+        let left = c.crashed();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, r.id);
+        assert!(smith_io::open(&left[0].model).is_ok(), "still opens");
+        // A session that can write replaces it: the old copy goes.
+        // Session ids are by the millisecond: start each in its own.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut d = Autosave::start(&dir);
+        d.adopt(r.clone());
+        assert!(d.write(&model(), None, None, false, None));
+        assert!(!r.model.exists());
+        d.finish();
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn an_adopted_copy_goes_when_the_work_is_saved_or_discarded() {
+        let dir = temp("autosave-adopt-clear");
+        let mut a = Autosave::start(&dir);
+        assert!(a.write(&model(), None, None, false, None));
+        drop(a.lock.take());
+        // Session ids are by the millisecond: start each in its own.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut b = Autosave::start(&dir);
+        let r = b.crashed().remove(0);
+        b.adopt(r.clone());
+        b.clear();
+        assert!(!r.model.exists());
+        b.finish();
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 

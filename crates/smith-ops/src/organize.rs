@@ -1,4 +1,4 @@
-//! SketchSmith — groups and components | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — groups and components | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Make Group / Make Component** ([`make_group`]) moves the chosen faces and
 //! edges of a context into a new definition and places one instance of it,
@@ -32,6 +32,10 @@
 //! re-expressed in the new frame and every instance of it is adjusted to
 //! match.
 //!
+//! Vertex group weights travel with the points, matched by group name in
+//! the context they land in (made there when missing); a point meeting one
+//! already there keeps the larger weight in each group.
+//!
 //! Faces keep their direction both ways. Moving geometry only redraws its
 //! lines and curves, so a loop that had no face in the source has none in
 //! the copy, and a face the copy would close by itself is removed again.
@@ -58,6 +62,9 @@ struct Piece {
     curves: Vec<CurvePiece>,
     /// Each face's outline points and normal.
     faces: Vec<(Vec<DVec3>, DVec3)>,
+    /// Every point of the piece with its vertex group weights by name
+    /// (empty when in no group).
+    weights: Vec<(DVec3, Vec<(String, f32)>)>,
 }
 
 /// Lifts `faces` and `edges` (and every edge of those faces) out of `src`.
@@ -113,6 +120,17 @@ fn take_piece(src: &Entities, faces: &[FaceId], edges: &[EdgeId]) -> (Piece, Vec
                 .push((src.loop_points(face.outer()), face.plane().normal()));
         }
     }
+    let mut points: Vec<VertexId> = all
+        .iter()
+        .filter_map(|e| src.edge(*e))
+        .flat_map(|e| e.vertices())
+        .collect();
+    points.sort_unstable();
+    points.dedup();
+    piece.weights = points
+        .into_iter()
+        .filter_map(|v| src.vertex(v).map(|x| (x.position(), src.named_weights(v))))
+        .collect();
     (piece, all)
 }
 
@@ -176,6 +194,14 @@ fn paste(dst: &mut Entities, piece: &Piece, m: &DMat4) -> Result<(), ModelError>
         .collect();
     for f in extra {
         dst.erase_face(f)?;
+    }
+
+    // Vertex group weights by name; a point meeting one already here
+    // keeps the larger weight in each group.
+    for (p, w) in &piece.weights {
+        if let Some(v) = dst.find_vertex(at(*p)) {
+            dst.merge_named_weights(v, w);
+        }
     }
 
     for (a, b, hidden) in &piece.lines {

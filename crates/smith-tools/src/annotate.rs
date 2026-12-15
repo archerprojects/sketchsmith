@@ -1,4 +1,4 @@
-//! SketchSmith — Dimensions and Text tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Dimensions and Text tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! * **Dimensions** — click an edge for its length, or click two points;
 //!   then move the cursor out and click where the dimension line goes.

@@ -1,4 +1,4 @@
-//! SketchSmith — per-context undo journal | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — per-context undo journal | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Collects the arena journals of one [`Entities`] into a single change set,
 //! and applies change sets for undo and redo. The vertex merge grid is derived
@@ -11,11 +11,12 @@ use crate::document::Instance;
 use crate::entities::{Edge, Entities, Face, Vertex};
 use crate::guides::Guide;
 use crate::ids::{
-    AnnotationId, CurveId, EdgeId, FaceId, GuideId, InstanceId, LayerId, SectionId, VertexId,
-    WrapId,
+    AnnotationId, CurveId, EdgeId, FaceId, GuideId, InstanceId, LayerId, SectionId, VertexGroupId,
+    VertexId, WrapId,
 };
 use crate::paint::Wrap;
 use crate::sections::SectionPlane;
+use crate::vertex_groups::VertexGroup;
 
 /// Every entity changed in one context by one transaction.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -29,6 +30,7 @@ pub(crate) struct EntitiesChange {
     annotations: Vec<SharedChange<AnnotationId, Annotation>>,
     sections: Vec<SharedChange<SectionId, SectionPlane>>,
     wraps: Vec<SharedChange<WrapId, Wrap>>,
+    vertex_groups: Vec<SharedChange<VertexGroupId, VertexGroup>>,
 }
 
 impl EntitiesChange {
@@ -42,6 +44,7 @@ impl EntitiesChange {
             && self.annotations.is_empty()
             && self.sections.is_empty()
             && self.wraps.is_empty()
+            && self.vertex_groups.is_empty()
     }
 }
 
@@ -56,6 +59,8 @@ impl Entities {
         self.annotations.begin_journal();
         self.sections.begin_journal();
         self.wraps.begin_journal();
+        self.vertex_groups.begin_journal();
+        self.settled.clear();
     }
 
     pub(crate) fn journal_open(&self) -> bool {
@@ -64,9 +69,11 @@ impl Entities {
 
     /// Whether the geometry (points, edges, faces, curves, groups) has been
     /// changed in the open transaction. Paint, edge marks and line styles are
-    /// Present-mode look, not geometry, and do not count.
+    /// Present-mode look, not geometry, and do not count; nor do vertex
+    /// groups and their weights.
     pub(crate) fn geometry_touched(&self) -> bool {
-        self.vertices.journal_touched()
+        self.vertices
+            .journal_changed_beyond(Vertex::same_but_weights)
             || self.edges.journal_changed_beyond(Edge::same_but_look)
             || self.faces.journal_changed_beyond(Face::same_but_paint)
             || self.curves.journal_touched()
@@ -113,6 +120,7 @@ impl Entities {
             annotations: self.annotations.take_journal(),
             sections: self.sections.take_journal(),
             wraps: self.wraps.take_journal(),
+            vertex_groups: self.vertex_groups.take_journal(),
         }
     }
 
@@ -145,5 +153,6 @@ impl Entities {
         self.annotations.apply(&change.annotations, undo);
         self.sections.apply(&change.sections, undo);
         self.wraps.apply(&change.wraps, undo);
+        self.vertex_groups.apply(&change.vertex_groups, undo);
     }
 }

@@ -1,4 +1,4 @@
-//! SketchSmith — zip archive writer | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — zip archive writer | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The little of the zip format a 3MF package needs: a handful of entries,
 //! each deflated, then the central directory. Plain zip only (no ZIP64), as

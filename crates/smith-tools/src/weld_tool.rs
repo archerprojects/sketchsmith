@@ -1,4 +1,4 @@
-//! SketchSmith — Weld and Point at Percentage tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Weld and Point at Percentage tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Weld:** click an edge and its whole connected chain becomes one curve
 //! (or select edges first and press Enter: the chain through the first).

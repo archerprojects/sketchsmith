@@ -1,4 +1,4 @@
-//! SketchSmith — Clean Up tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Clean Up tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Set the passes and values in Operation Inputs, then press Enter: Clean
 //! Up runs on the selection's points, or on everything in the open context

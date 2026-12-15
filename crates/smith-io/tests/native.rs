@@ -1,10 +1,10 @@
-//! SketchSmith — native format tests | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — native format tests | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Round trips of the native `.glb` format:
 //! save → open reproduces the model exactly, including curves of every kind,
 //! edge flags, holes, fins, groups, components, the view and the drawing axes,
 //! materials with their images, paint, wraps, edge marks and line styles and
-//! the saved mode; and that smoothing (marks, the angle) never changes the
+//! the saved mode, vertex groups and their weights; and that smoothing (marks, the angle) never changes the
 //! geometry saved;
 //! the viewer layer is in metres; a newer schema is flagged; a `.glb`
 //! from another application is refused; saving is atomic.
@@ -16,7 +16,10 @@
 //! `guides.glb` schema 3, `annotations.glb` schema 4, `scenes.glb`
 //! schema 5, `sections.glb` schema 6, `shape_recipe.glb` schema 7 and
 //! `sweep_recipe.glb` schema 8, `loft_recipe.glb` schema 9 and
-//! `edges_recipe.glb` schema 10, `paint_look.glb` schema 11. To write a
+//! `edges_recipe.glb` schema 10, `paint_look.glb` schema 11,
+//! `vertex_groups.glb` schema 18, `vertex_group_locks.glb` schema 19,
+//! `suite_profiles.glb` schema 20. To
+//! write a
 //! fixture that is missing, run
 //! `SKETCHSMITH_WRITE_FIXTURES=1 cargo test -p smith-io --test native`
 //! (existing fixtures are never overwritten).
@@ -651,7 +654,80 @@ fn edges_recipe() -> NativeFile {
     file
 }
 
-const FIXTURES: [(&str, Builder); 15] = [
+/// The cube with two vertex groups at the root, and a component whose
+/// definition has its own (schema 18).
+fn vertex_groups() -> NativeFile {
+    let mut file = cube();
+    draw(&mut file.document, |d| {
+        let r = d.root_mut();
+        let top = r.add_vertex_group("Top");
+        let base = r.add_vertex_group("Base");
+        let vs: Vec<_> = r.vertex_ids().collect();
+        for v in vs {
+            let z = r.vertex(v).map_or(0.0, |x| x.position().z);
+            if z > 5.0 {
+                r.assign_to_vertex_group(top, &[v], 1.0);
+            } else {
+                r.assign_to_vertex_group(base, &[v], 0.375);
+                r.assign_to_vertex_group(top, &[v], 0.1);
+            }
+        }
+        let comp = d.create_definition("Tab", DefinitionKind::Component);
+        let c = d.context_entities_mut(Some(comp)).expect("def");
+        let s = [
+            p(0.0, 0.0, 0.0),
+            p(6.0, 0.0, 0.0),
+            p(6.0, 3.0, 0.0),
+            p(0.0, 3.0, 0.0),
+        ];
+        for i in 0..4 {
+            c.add_line(s[i], s[(i + 1) % 4])?;
+        }
+        let edge = c.add_vertex_group("Edge");
+        let a = c.find_vertex(s[0]).ok_or(ModelError::NoSuchEntity)?;
+        c.assign_to_vertex_group(edge, &[a], 0.75);
+        c.add_vertex_group("Empty");
+        d.add_instance(None, comp, DMat4::from_translation(p(20.0, 0.0, 0.0)), "")?;
+        Ok(())
+    });
+    file
+}
+
+/// Vertex groups out of the order they were made, one locked (schema 19).
+fn vertex_group_locks() -> NativeFile {
+    let mut file = vertex_groups();
+    draw(&mut file.document, |d| {
+        let r = d.root_mut();
+        let base = r
+            .vertex_group_by_name("Base")
+            .ok_or(ModelError::NoSuchEntity)?;
+        r.move_vertex_group(base, true);
+        r.set_vertex_group_locked(base, true);
+        Ok(())
+    });
+    file
+}
+
+/// The suite's profiles carried from a file, and a part using one
+/// (schema 20).
+fn suite_profiles() -> NativeFile {
+    let mut file = groups_view_axes();
+    file.document.set_suite_shared(Some(SUITE_ROOT.into()));
+    draw(&mut file.document, |d| {
+        let r = d.root_mut();
+        let left = r
+            .instance_ids()
+            .find(|i| r.instance(*i).is_some_and(|x| x.name == "Left"))
+            .ok_or(ModelError::NoSuchEntity)?;
+        r.set_instance_profile(left, Some(1))
+    });
+    file
+}
+
+/// A carried `SUITE_shared` root: compact, keys sorted, as it reads back.
+const SUITE_ROOT: &str = r#"{"default_profile":0,"profiles":[{"name":"Alumina","shrinkage_xy_pct":20.0},{"name":"Zirconia","shrinkage_xy_pct":null}],"version":1}"#;
+
+const FIXTURES: [(&str, Builder); 18] = [
     ("cube_10mm.glb", cube),
     ("square_with_hole.glb", square_with_hole),
     ("all_curves.glb", all_curves),
@@ -667,6 +743,9 @@ const FIXTURES: [(&str, Builder); 15] = [
     ("loft_recipe.glb", loft_recipe),
     ("edges_recipe.glb", edges_recipe),
     ("paint_look.glb", paint_look),
+    ("vertex_groups.glb", vertex_groups),
+    ("vertex_group_locks.glb", vertex_group_locks),
+    ("suite_profiles.glb", suite_profiles),
 ];
 
 /// A 2 × 1 pixel PNG (red, blue).
@@ -785,7 +864,7 @@ fn materials_share_one_image_and_unused_ones_are_not_saved() {
     assert_eq!(json["images"].as_array().map(Vec::len), Some(1));
     assert_eq!(json["images"][0]["mimeType"], "image/png");
     let ext = &json["extensions"]["SKETCHSMITH_model"];
-    assert_eq!(ext["schema"], 17);
+    assert_eq!(ext["schema"], smith_io::native::SCHEMA);
     assert_eq!(ext["present"], true);
     assert_eq!(
         ext["document"]["materials"].as_array().map(Vec::len),
@@ -833,7 +912,7 @@ fn labels_on_an_edge_and_a_face_come_back_tied_to_them() {
     });
     let bytes = write_glb(&file).expect("save");
     let ext = &json_of(&bytes)["extensions"]["SKETCHSMITH_model"];
-    assert_eq!(ext["schema"], 17);
+    assert_eq!(ext["schema"], smith_io::native::SCHEMA);
     let opened = read_glb(&bytes).expect("open").file;
     let anchors: Vec<Anchor> = opened
         .document
@@ -1277,6 +1356,156 @@ fn a_document_on_base_only_writes_no_layer_fields() {
     assert!(model["document"].get("layers").is_none());
     assert!(model["document"]["root"].get("edge_layers").is_none());
     assert!(model["document"]["root"].get("face_flags").is_none());
+}
+
+#[test]
+fn vertex_groups_reach_the_viewer_layer_as_point_values() {
+    let file = vertex_groups();
+    let json = json_of(&write_glb(&file).expect("w"));
+    let root = &json["extensions"]["SKETCHSMITH_model"]["document"]["root"];
+    assert_eq!(root["vertex_groups"], serde_json::json!(["Top", "Base"]));
+    assert!(root["vertex_weights"].is_object());
+    // The root's mesh: each triangle primitive has `_Top` and `_Base`,
+    // one float per point, 0 where a point is not in the group.
+    let prim = json["meshes"][0]["primitives"]
+        .as_array()
+        .expect("prims")
+        .iter()
+        .find(|p| p["mode"].as_u64().unwrap_or(4) == 4)
+        .expect("triangles");
+    let count = |key: &str| {
+        let a = prim["attributes"][key].as_u64().expect(key) as usize;
+        let acc = &json["accessors"][a];
+        if key.starts_with('_') {
+            assert_eq!(acc["type"], "SCALAR", "{key}");
+            assert_eq!(acc["componentType"], 5126, "{key}");
+        }
+        acc["count"].as_u64().expect("count")
+    };
+    let points = count("POSITION");
+    assert_eq!(count("_Top"), points);
+    assert_eq!(count("_Base"), points);
+    // The component's empty group goes nowhere in the viewer layer.
+    let text = serde_json::to_string(&json["meshes"]).expect("json");
+    assert!(text.contains("\"_Edge\"") && !text.contains("\"_Empty\""));
+    // Without groups, nothing is written.
+    let plain = json_of(&write_glb(&cube()).expect("w"));
+    let root = &plain["extensions"]["SKETCHSMITH_model"]["document"]["root"];
+    assert!(root["vertex_groups"].is_null() && root["vertex_weights"].is_null());
+    assert!(
+        !serde_json::to_string(&plain["meshes"])
+            .expect("j")
+            .contains("\"_")
+    );
+}
+
+#[test]
+fn vertex_group_order_and_locks_round_trip() {
+    let file = vertex_group_locks();
+    let json = json_of(&write_glb(&file).expect("w"));
+    let root = &json["extensions"]["SKETCHSMITH_model"]["document"]["root"];
+    assert_eq!(root["vertex_groups"], serde_json::json!(["Base", "Top"]));
+    assert_eq!(root["vertex_group_locks"], serde_json::json!([true, false]));
+    let opened = read_glb(&write_glb(&file).expect("w")).expect("r");
+    let r = opened.file.document.root();
+    let names: Vec<&str> = r
+        .vertex_group_ids()
+        .filter_map(|g| r.vertex_group(g).map(|x| x.name()))
+        .collect();
+    assert_eq!(names, ["Base", "Top"]);
+    let base = r.vertex_group_by_name("Base").expect("base");
+    assert!(r.vertex_group(base).expect("g").locked());
+    // Weights follow the groups to their new places.
+    let top = r.vertex_group_by_name("Top").expect("top");
+    assert_eq!(r.vertex_group_size(top), 8);
+    assert_eq!(r.vertex_group_size(base), 4);
+    // No lock: nothing written.
+    let plain = json_of(&write_glb(&vertex_groups()).expect("w"));
+    assert!(
+        plain["extensions"]["SKETCHSMITH_model"]["document"]["root"]["vertex_group_locks"]
+            .is_null()
+    );
+}
+
+#[test]
+fn locked_groups_go_in_the_suite_section() {
+    let json = json_of(&write_glb(&vertex_group_locks()).expect("w"));
+    let mesh = &json["meshes"][0];
+    assert_eq!(
+        mesh["extensions"]["SUITE_shared"]["locked_groups"],
+        serde_json::json!(["Base"])
+    );
+    assert_eq!(
+        json["extensions"]["SUITE_shared"],
+        serde_json::json!({ "version": 1 })
+    );
+    let used: Vec<&str> = json["extensionsUsed"]
+        .as_array()
+        .expect("used")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(used, ["SKETCHSMITH_model", "SUITE_shared"]);
+    assert!(json.get("extensionsRequired").is_none());
+    // Nothing locked, nothing carried: no suite section.
+    let plain = json_of(&write_glb(&vertex_groups()).expect("w"));
+    assert!(plain["extensions"].get("SUITE_shared").is_none());
+    assert_eq!(
+        plain["extensionsUsed"],
+        serde_json::json!(["SKETCHSMITH_model"])
+    );
+}
+
+#[test]
+fn the_suite_profiles_are_carried_through() {
+    let file = suite_profiles();
+    let bytes = write_glb(&file).expect("w");
+    let json = json_of(&bytes);
+    assert_eq!(
+        json["extensions"]["SUITE_shared"],
+        serde_json::from_str::<Value>(SUITE_ROOT).expect("root")
+    );
+    let left = json["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["name"] == "Left")
+        .expect("Left");
+    assert_eq!(left["extensions"]["SUITE_shared"]["profile"], 1);
+    let opened = read_glb(&bytes).expect("r");
+    assert!(!opened.suite_newer);
+    assert_eq!(opened.file.document.suite_shared(), Some(SUITE_ROOT));
+    // A field this build does not know stays; a newer version is flagged.
+    let mut newer = json.clone();
+    newer["extensions"]["SUITE_shared"]["version"] = 2.into();
+    newer["extensions"]["SUITE_shared"]["future"] = "kept".into();
+    let opened = read_glb(&glb_with(&newer, &bytes)).expect("r");
+    assert!(opened.suite_newer);
+    let again = json_of(&write_glb(&opened.file).expect("w"));
+    assert_eq!(again["extensions"]["SUITE_shared"]["future"], "kept");
+    assert_eq!(again["extensions"]["SUITE_shared"]["version"], 2);
+}
+
+/// `bytes` with its JSON chunk replaced by `json`.
+fn glb_with(json: &Value, bytes: &[u8]) -> Vec<u8> {
+    let bin_at = 20 + u32::from_le_bytes(bytes[12..16].try_into().expect("len")) as usize;
+    let bin_len = u32::from_le_bytes(bytes[bin_at..bin_at + 4].try_into().expect("len")) as usize;
+    let bin = &bytes[bin_at + 8..bin_at + 8 + bin_len];
+    glb_pack(&serde_json::to_vec(json).expect("json"), bin)
+}
+
+#[test]
+fn bad_vertex_weights_refuse_the_file() {
+    let bytes = write_glb(&vertex_groups()).expect("w");
+    let mut json = json_of(&bytes);
+    // A group index past the list.
+    json["extensions"]["SKETCHSMITH_model"]["document"]["root"]["vertex_groups"] =
+        serde_json::json!(["Top"]);
+    let bin_at = 20 + u32::from_le_bytes(bytes[12..16].try_into().expect("len")) as usize;
+    let bin_len = u32::from_le_bytes(bytes[bin_at..bin_at + 4].try_into().expect("len")) as usize;
+    let bin = &bytes[bin_at + 8..bin_at + 8 + bin_len];
+    let rebuilt = glb_pack(&serde_json::to_vec(&json).expect("json"), bin);
+    assert!(read_glb(&rebuilt).is_err());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! # smith-tools
 //!
-//! SketchSmith — interactive tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — interactive tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The tool state-machine trait and the interactive tools. A tool turns snapped points ([`Inference`]) and typed values
 //! ([`TypedValue`]) into a [`DrawOp`]; the canvas runs the op as one undo
@@ -33,6 +33,7 @@ mod circle;
 mod cleanup_tool;
 mod copy_path_tool;
 mod curve_maker;
+mod drain_tool;
 mod edges_tool;
 mod edit_curve;
 mod eraser;
@@ -73,6 +74,7 @@ pub use circle::CircleTool;
 pub use cleanup_tool::CleanUpTool;
 pub use copy_path_tool::CopyAlongPathTool;
 pub use curve_maker::CurveMakerTool;
+pub use drain_tool::{DEFAULT_DIAMETER, DrainHoleTool};
 pub use edges_tool::EdgesTool;
 pub use edit_curve::CurveEditTool;
 pub use eraser::EraserTool;
@@ -112,7 +114,7 @@ pub struct Ctx<'a> {
     /// sizing and centring.
     pub instances: &'a smith_ops::modify::InstanceBoxes,
     /// The edges of each group and component in the context, for previews.
-    pub instance_lines: &'a smith_ops::modify::InstanceLines,
+    pub instance_lines: &'a dyn smith_ops::modify::LinesOf,
     /// World size of one screen pixel near the cursor, mm.
     pub pixel: f64,
     /// Where the cursor is on the canvas, 0–1 across and down from the top
@@ -306,9 +308,14 @@ pub trait Tool {
     fn use_view(&mut self, _view: smith_ops::cut::View) {}
     /// Proportional editing, while it is on (Move uses it).
     fn use_proportional(&mut self, _p: Option<smith_ops::modify::Proportional>) {}
-    /// The Pivot, while Pivot Active is on (Rotate, Scale and Mirror work
-    /// around it).
+    /// The point to work about, from the Pivot Point setting (Rotate,
+    /// Scale and Mirror): the 3D cursor, the median point or the active
+    /// element; `None` for the point clicked.
     fn use_pivot(&mut self, _pivot: Option<DVec3>) {}
+    /// The Pivot Point setting's other two choices: Bounding Box Center
+    /// (`bounding`), and Individual Origins (`each`: each piece about its
+    /// own centre).
+    fn use_pivot_mode(&mut self, _bounding: bool, _each: bool) {}
     /// Edit Shape: start editing the shape group with definition
     /// `definition`, made with `spec` (Shapes only).
     fn use_shape(&mut self, _definition: smith_model::DefinitionId, _spec: smith_model::ShapeSpec) {
@@ -480,6 +487,8 @@ pub enum DrawKind {
     ExtendToFace,
     /// Bridge.
     Bridge,
+    /// Drain Hole.
+    DrainHole,
     /// Loft along Path.
     Loft,
     /// Loft (by spline: no path).
@@ -543,6 +552,7 @@ impl DrawKind {
             DrawKind::Bisector => "Bisector",
             DrawKind::ExtendToFace => "Extend to Face",
             DrawKind::Bridge => "Bridge",
+            DrawKind::DrainHole => "Drain Hole",
             DrawKind::Loft => "Loft along Path",
             DrawKind::LoftSpline => "Loft",
             DrawKind::CopyAlongPath => "Copy Along Path",
@@ -602,6 +612,7 @@ impl DrawKind {
             DrawKind::Bisector => Box::new(PairTool::new(PairKind::Bisector)),
             DrawKind::ExtendToFace => Box::new(ExtendFaceTool::default()),
             DrawKind::Bridge => Box::new(BridgeTool::default()),
+            DrawKind::DrainHole => Box::new(DrainHoleTool::default()),
             DrawKind::Loft => Box::new(LoftTool::along_path()),
             DrawKind::LoftSpline => Box::new(LoftTool::by_spline()),
             DrawKind::CopyAlongPath => Box::new(CopyAlongPathTool::default()),
@@ -620,10 +631,8 @@ pub(crate) fn item_lines(ctx: &Ctx<'_>, items: &[Pickable]) -> Vec<[DVec3; 2]> {
         .map(|(a, b)| [a, b])
         .collect();
     for p in items {
-        if let Pickable::Instance(i) = p
-            && let Some(l) = ctx.instance_lines.get(i)
-        {
-            lines.extend(l.iter().copied());
+        if let Pickable::Instance(i) = p {
+            lines.extend(ctx.instance_lines.lines_of(*i));
         }
     }
     lines

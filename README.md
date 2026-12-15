@@ -2,11 +2,11 @@
 
 Sketch ideas in 3D and hand them off: a light 3D sketching application for Linux, in
 the spirit of SketchUp's push-and-pull modelling. Draw edges and faces, extrude, loft,
-revolve and skin them, paint and label them, and export to OBJ, STL, glTF, 3MF, STEP,
-DXF, PDF, SVG and PNG. SketchUp `.skp` files (2013–2020) import with their groups,
-components, layers, paint, guides and labels.
+revolve and skin them, paint and label them, import OBJ, STL, DAE, SVG, glTF and 3MF,
+and export to OBJ, STL, glTF, 3MF, STEP, DXF, PDF, SVG and PNG. SketchUp `.skp` files
+(2013–2020) import with their groups, components, layers, paint, guides and labels.
 
-**Version:** 1.0.0 — Thursday 12 November 2026
+**Version:** 1.1.0 — Tuesday 15 December 2026
 **Flatpak ID:** `io.github.archerprojects.SketchSmith`
 **Platform:** Linux (Flatpak) · Wayland and X11 · x86_64
 **Developer:** archerprojects — <archer.projects@proton.me> · GitHub [@archerprojects](https://github.com/archerprojects)
@@ -73,7 +73,7 @@ flatpak install -y --user flathub org.freedesktop.Platform//26.08
 **3. SketchSmith (to install, and to update).**
 
 > [!TIP]
-> Download the `.flatpak` file (for example `SketchSmith-1.0.0-x86_64.flatpak`)
+> Download the `.flatpak` file (for example `SketchSmith-1.1.0-x86_64.flatpak`)
 > from the **Assets** list at the bottom of the latest release:
 > https://github.com/archerprojects/sketchsmith/releases/latest
 >
@@ -126,12 +126,15 @@ system-wide copy.
 
 ## Build from source (developers only, not needed to install)
 
-SketchSmith is written in Rust (winit, wgpu and egui). It needs **Rust 1.95** or newer.
+SketchSmith is written in Rust (winit, wgpu and egui). The repository pins the Rust
+toolchain it is built and checked with in `rust-toolchain.toml` (Rust 1.99.1);
+[rustup](https://rustup.rs/) installs and uses it on its own. Without rustup, Rust 1.95
+or newer builds it. `--locked` builds exactly the crate versions in `Cargo.lock`.
 
 ```bash
-cargo run -p sketchsmith                 # run while developing
-cargo build --workspace --release        # release build: target/release/sketchsmith
-cargo test --workspace                   # the tests
+cargo run -p sketchsmith                           # run while developing
+cargo build --workspace --release --locked         # release build: target/release/sketchsmith
+cargo test --workspace --locked                    # the tests
 ```
 
 To build the Flatpak bundle yourself you need **flatpak** and **flatpak-builder**, and
@@ -148,7 +151,7 @@ Then, from the repository folder (regenerate `cargo-sources.json` first whenever
 ```bash
 python3 flatpak-cargo-generator.py Cargo.lock -o packaging/flatpak/cargo-sources.json
 flatpak-builder --install-deps-from=flathub --force-clean --repo=repo build-dir packaging/flatpak/io.github.archerprojects.SketchSmith.yml
-flatpak build-bundle repo SketchSmith-1.0.0-x86_64.flatpak io.github.archerprojects.SketchSmith --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+flatpak build-bundle repo SketchSmith-1.1.0-x86_64.flatpak io.github.archerprojects.SketchSmith --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
 ```
 
 ---
@@ -164,4 +167,4 @@ name a file format SketchSmith can read.
 
 ---
 
-*End README.md — version 1.0.0 — Thursday 12 November 2026*
+*End README.md — version 1.1.0 — Tuesday 15 December 2026*

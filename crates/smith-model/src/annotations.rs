@@ -1,4 +1,4 @@
-//! SketchSmith — dimensions and text | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — dimensions and text | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Annotations are what the Dimensions and Text tools leave in a context:
 //!

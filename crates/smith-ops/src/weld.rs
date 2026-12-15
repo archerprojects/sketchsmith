@@ -1,4 +1,4 @@
-//! SketchSmith — Weld | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Weld | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Welds a chain of connected edges into one curve (a polyline curve), so
 //! Edit Curve and the path tools treat it as one. Vertices sets how many

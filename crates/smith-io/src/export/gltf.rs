@@ -1,4 +1,4 @@
-//! SketchSmith — plain glTF export | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — plain glTF export | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The model as plain glTF 2.0 for Blender and viewers: `name.gltf` (JSON),
 //! `name.bin` beside it, and the texture images in `name_textures/` (only
@@ -14,7 +14,7 @@ use std::path::Path;
 
 use smith_model::{Document, ImageFormat, TextureImage};
 
-use super::{Scope, clear_textures, safe_name, write_file};
+use super::{Scope, safe_name};
 use crate::error::IoError;
 
 /// The files of one glTF export, before they are written.
@@ -28,8 +28,8 @@ pub(crate) struct GltfFiles {
 }
 
 /// Writes what `scope` exports from `doc` as `path` (a `.gltf`), with its
-/// `.bin` and textures folder. Files left by an earlier export of the same
-/// name are replaced.
+/// `.bin` and textures folder. Files an earlier export of the same name
+/// wrote are replaced; other files are never touched.
 ///
 /// # Errors
 /// [`IoError::Os`] when a file cannot be written; [`IoError::TooLarge`].
@@ -40,20 +40,17 @@ pub fn write_gltf(path: &Path, doc: &Document, scope: Scope<'_>) -> Result<(), I
         .unwrap_or_else(|| "model".into());
     let files = gltf_files(&stem, doc, scope)?;
     let textures = path.with_file_name(textures_folder(&stem));
-    clear_textures(&textures)?;
-    if !files.images.is_empty() {
-        std::fs::create_dir_all(&textures)?;
-        for (name, bytes) in &files.images {
-            write_file(&textures.join(name), bytes)?;
-        }
-    }
-    let bin = path.with_extension("bin");
-    if files.bin.is_empty() {
-        let _ = std::fs::remove_file(&bin);
-    } else {
-        write_file(&bin, &files.bin)?;
-    }
-    write_file(path, &files.json)
+    let bin = (!files.bin.is_empty()).then_some(files.bin.as_slice());
+    super::set::write_set(&super::set::ExportSet {
+        textures: &textures,
+        owner: "gltf",
+        other: "obj",
+        images: &files.images,
+        files: vec![
+            (path.with_extension("bin"), bin),
+            (path.to_path_buf(), Some(&files.json)),
+        ],
+    })
 }
 
 /// The textures folder's name for an export named `stem`.

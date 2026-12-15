@@ -1,4 +1,4 @@
-//! SketchSmith — polygon triangulation | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — polygon triangulation | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Triangulates a planar polygon with holes, given in 2D plane coordinates, for
 //! display, picking, and mesh export. Faces in the model are n-gons;

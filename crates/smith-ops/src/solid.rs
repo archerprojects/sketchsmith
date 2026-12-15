@@ -1,4 +1,4 @@
-//! SketchSmith — Inspect Manifold | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Inspect Manifold | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Inspect Manifold: [`inspect_solid`] only finds; it changes nothing. Faces are grouped into
 //! shells: faces joined through edges that exactly two faces share. Each

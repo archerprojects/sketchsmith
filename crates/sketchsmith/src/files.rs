@@ -1,4 +1,4 @@
-//! SketchSmith — file state and dialogs | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — file state and dialogs | v1.1.0 | Tuesday 15 December 2026
 //!
 //! What the shell needs to open and save native files:
 //!
@@ -6,7 +6,7 @@
 //!   wrote it, and the model state at the last save (document revision and drawing-axes
 //!   count), from which the window title and the unsaved-changes prompt follow.
 //! * File dialogs are the desktop's own, through the XDG desktop portal
-//!   (`rfd`), so they work the same inside the Flatpak. Each runs on a worker
+//!   (`portal.rs`), so they work the same inside the Flatpak. Each runs on a worker
 //!   thread: waiting on the main thread would stop the window answering the
 //!   compositor, and GNOME would offer to force-quit it. The worker wakes the
 //!   event loop when the user has chosen; [`Files::poll`] collects the choice.
@@ -25,6 +25,7 @@ use smith_io::import::{ImportFormat, ImportOptions};
 use winit::window::Window;
 
 use crate::APP_NAME;
+use crate::portal;
 
 /// Something that would discard the current model, so it asks first when
 /// there are unsaved changes.
@@ -76,7 +77,9 @@ pub enum Purpose {
 /// A file dialog running on its worker thread.
 struct Pending {
     purpose: Purpose,
-    answer: Receiver<Option<PathBuf>>,
+    /// The chosen file, `None` when cancelled; `Err` when the portal could
+    /// not show the dialog.
+    answer: Receiver<Result<Option<PathBuf>, String>>,
 }
 
 /// Lets a worker thread wake the event loop.
@@ -99,6 +102,9 @@ pub struct Files {
     pub name: Option<String>,
     /// Written by a newer SketchSmith: saving over it asks first.
     pub newer: bool,
+    /// Its suite section (`SUITE_shared`) is a newer version than this
+    /// build knows: saving over it asks first.
+    pub suite_newer: bool,
     /// A save over a newer file waiting on its prompt: the file, and the
     /// action to carry on with once it is saved.
     pub newer_prompt: Option<(PathBuf, Option<Discard>)>,
@@ -107,6 +113,8 @@ pub struct Files {
     /// The action waiting on the unsaved-changes prompt.
     pub confirm: Option<Discard>,
     pending: Option<Pending>,
+    /// An Open With handed to the portal, still answering.
+    handing: Option<Receiver<Result<(), String>>>,
     /// Message to show (errors, warnings).
     pub notice: Option<Notice>,
     window: Option<Arc<Window>>,
@@ -121,10 +129,12 @@ impl Files {
             path: None,
             name: None,
             newer: false,
+            suite_newer: false,
             newer_prompt: None,
             saved: (0, 0),
             confirm: None,
             pending: None,
+            handing: None,
             notice: None,
             window,
             wake,
@@ -202,7 +212,7 @@ impl Files {
 
         #[cfg(debug_assertions)]
         if let Some(fixed) = std::env::var_os("SKETCHSMITH_DIALOG_PATH") {
-            let _ = tx.send(Some(PathBuf::from(fixed)));
+            let _ = tx.send(Ok(Some(PathBuf::from(fixed))));
             self.pending = Some(Pending {
                 purpose,
                 answer: rx,
@@ -216,55 +226,74 @@ impl Files {
             Purpose::Import(f, _) => Some(*f),
             _ => None,
         };
-        let mut dialog = if image {
-            rfd::FileDialog::new()
-                .add_filter("PNG or JPEG image", &["png", "jpg", "jpeg"])
-                .set_title("Load Image")
+        let filter = |label: &str, exts: &[&str]| portal::Filter::extensions(label, exts);
+        let (title, filters) = if image {
+            (
+                "Load Image".to_owned(),
+                vec![filter("PNG or JPEG image", &["png", "jpg", "jpeg"])],
+            )
         } else if let Some(f) = import {
-            rfd::FileDialog::new()
-                .add_filter(f.filter(), f.extensions())
-                .set_title(format!("Import {}", f.name()))
+            (
+                format!("Import {}", f.name()),
+                vec![filter(f.filter(), f.extensions())],
+            )
         } else if let Some(f) = export {
-            rfd::FileDialog::new()
-                .add_filter(f.filter(), &[f.extension()])
-                .set_title(format!("Export {}", f.name()))
+            (
+                format!("Export {}", f.name()),
+                vec![filter(f.filter(), &[f.extension()])],
+            )
         } else if saving {
-            rfd::FileDialog::new()
-                .add_filter("SketchSmith model (.glb)", &["glb"])
-                .set_title("Save As")
+            (
+                "Save As".to_owned(),
+                vec![filter("SketchSmith model (.glb)", &["glb"])],
+            )
         } else {
             // Open takes an SKP too, as a new model.
             let skp = ImportFormat::Skp;
-            rfd::FileDialog::new()
-                .add_filter("SketchSmith model (.glb)", &["glb"])
-                .add_filter(skp.filter(), skp.extensions())
-                .set_title("Open")
+            (
+                "Open".to_owned(),
+                vec![
+                    filter("SketchSmith model (.glb)", &["glb"]),
+                    filter(skp.filter(), skp.extensions()),
+                ],
+            )
         };
-        if let Some(dir) = self.path.as_deref().and_then(Path::parent)
-            && !image
-        {
-            dialog = dialog.set_directory(dir);
-        }
-        if saving {
+        let folder = if image {
+            None
+        } else {
+            self.path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        };
+        let name = saving.then(|| {
             // An unsaved model opened from an SKP offers its name.
             let named = self
                 .name
                 .as_ref()
                 .map(|n| PathBuf::from(format!("{n}.{}", smith_io::NATIVE_EXTENSION)));
             let open = self.path.as_deref().or(named.as_deref());
-            let name = suggested_name(open, export, render_name.as_deref());
-            dialog = dialog.set_file_name(name);
-        }
-        if let Some(w) = &self.window {
-            dialog = dialog.set_parent(&**w);
-        }
+            suggested_name(open, export, render_name.as_deref())
+        });
+        let request = portal::Request {
+            title,
+            filters,
+            current: 0,
+            name,
+            folder,
+        };
+        let parent = self
+            .window
+            .as_deref()
+            .map(portal::parent_of)
+            .unwrap_or_default();
         std::thread::spawn(move || {
             let answer = if saving {
-                dialog.save_file()
+                portal::save_file(&parent, &request)
             } else {
-                dialog.pick_file()
+                portal::open_file(&parent, &request)
             };
-            let _ = tx.send(answer);
+            let _ = tx.send(answer.map(|p| p.map(|p| p.path)).map_err(failure_text));
             wake();
         });
         self.pending = Some(Pending {
@@ -279,7 +308,11 @@ impl Files {
     pub fn poll(&mut self) -> Option<(Purpose, Option<PathBuf>)> {
         let pending = self.pending.as_ref()?;
         let answer = match pending.answer.try_recv() {
-            Ok(a) => a,
+            Ok(Ok(a)) => a,
+            Ok(Err(why)) => {
+                self.notify("No File Dialog", why);
+                None
+            }
             Err(mpsc::TryRecvError::Empty) => return None,
             Err(mpsc::TryRecvError::Disconnected) => None,
         };
@@ -293,6 +326,53 @@ impl Files {
             | Purpose::Import(..) => answer,
         };
         Some((pending.purpose, answer))
+    }
+}
+
+impl Files {
+    /// Hands `path` to the desktop's Open With chooser (another suite
+    /// application's file), on a worker; a failure shows a message the next
+    /// time the shell polls.
+    pub fn open_with(&mut self, path: PathBuf) {
+        let parent = self
+            .window
+            .as_deref()
+            .map(portal::parent_of)
+            .unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::clone(&self.wake);
+        std::thread::spawn(move || {
+            let _ = tx.send(portal::open_with(&parent, &path).map_err(failure_text));
+            wake();
+        });
+        self.handing = Some(rx);
+    }
+
+    /// A finished Open With: shows its failure, if any.
+    pub fn poll_open_with(&mut self) {
+        let Some(rx) = &self.handing else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) | Err(mpsc::TryRecvError::Disconnected) => self.handing = None,
+            Ok(Err(why)) => {
+                self.handing = None;
+                self.notify("Couldn't Open in Another Application", why);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+/// The message for a portal call that failed.
+fn failure_text(f: portal::Failure) -> String {
+    match f {
+        portal::Failure::NoPortal => {
+            "The desktop portal did not answer. Install xdg-desktop-portal and a desktop backend \
+             (GTK, GNOME or KDE), then try again."
+                .into()
+        }
+        portal::Failure::Other(why) => why,
     }
 }
 

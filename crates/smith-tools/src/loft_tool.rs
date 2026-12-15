@@ -1,4 +1,4 @@
-//! SketchSmith — Loft and Loft along Path tools | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Loft and Loft along Path tools | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Loft along Path:** with Paths at 2 (Operation Inputs, set before
 //! picking), click Path 1 then Path 2, and the profiles are turned and

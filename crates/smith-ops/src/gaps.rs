@@ -1,4 +1,4 @@
-//! SketchSmith — Close Gaps | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Close Gaps | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`close_gaps`] closes the gaps sketching leaves: an open end (a vertex
 //! with one edge) within the Gap distance of other geometry is joined to

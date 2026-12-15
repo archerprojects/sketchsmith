@@ -1,4 +1,4 @@
-//! SketchSmith — merging points | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — merging points | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`Entities::merge_vertices`] joins points into one, as Blender's Merge by
 //! Distance does. Points named together form groups (a point merged with a
@@ -198,6 +198,8 @@ impl Entities {
             }
         }
         for v in &moved {
+            // A merged point's weights join the point it merges into.
+            self.merge_weights_of(*v, to(*v));
             if let Some(gone) = self.vertices.remove(*v) {
                 self.grid.remove(*v, gone.position());
             }

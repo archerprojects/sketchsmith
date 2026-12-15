@@ -1,4 +1,4 @@
-//! SketchSmith — SVG drawings | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — SVG drawings | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A drawing laid on paper as SVG, sized in millimetres (`width="210mm"`,
 //! one user unit per millimetre), so it prints and cuts at its scale. Each

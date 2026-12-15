@@ -1,4 +1,4 @@
-//! SketchSmith — scenes | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — scenes | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A scene is a saved way of looking at the model: the camera, the mode
 //! (Edit, or Present with its look), that mode's display style, which

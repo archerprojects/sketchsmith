@@ -1,4 +1,4 @@
-//! SketchSmith — screen-space selection picking | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — screen-space selection picking | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Turns a click or a drag rectangle into the entities it selects.
 //!
@@ -17,27 +17,8 @@ use smith_geom::intersect::closest_points_segments;
 use smith_geom::{DVec2, DVec3};
 use smith_model::{EdgeId, Entities, Pickable, SelectKind, VertexId};
 
-use crate::bvh::{FaceBvh, SegmentBvh};
-
-/// The edge and vertex indexes picking looks through, built once per
-/// change of the geometry they index.
-#[derive(Debug, Clone, Default)]
-pub struct PickIndex {
-    /// The edges.
-    pub edges: SegmentBvh<EdgeId>,
-    /// The vertices.
-    pub vertices: SegmentBvh<VertexId>,
-}
-
-impl PickIndex {
-    /// Both indexes for `entities`.
-    pub fn build(entities: &Entities) -> Self {
-        Self {
-            edges: SegmentBvh::edges(entities),
-            vertices: SegmentBvh::vertices(entities),
-        }
-    }
-}
+use crate::bvh::SegmentBvh;
+use crate::scene::SceneIndex;
 
 /// Default edge pick radius in logical pixels.
 pub const EDGE_PICK_PX: f64 = 6.0;
@@ -45,62 +26,61 @@ pub const EDGE_PICK_PX: f64 = 6.0;
 /// Vertex pick radius in logical pixels.
 pub const VERTEX_PICK_PX: f64 = 8.0;
 
-/// Picks the item of `kind` under the cursor: the nearest vertex within
-/// [`VERTEX_PICK_PX`] not hidden behind a face, an edge as
-/// [`pick_click`] chooses one, or the face under the cursor.
+/// Picks the item of `kind` under the cursor in `entities` alone: the
+/// nearest vertex within [`VERTEX_PICK_PX`] not hidden behind a face, an
+/// edge as [`pick_click`] chooses one, or the face under the cursor.
 pub fn pick_kind(
     entities: &Entities,
-    bvh: &FaceBvh,
     origin: DVec3,
     dir: DVec3,
     px_at: impl Fn(f64) -> f64,
     kind: SelectKind,
 ) -> Option<Pickable> {
-    pick_kind_in(&PickIndex::build(entities), bvh, origin, dir, px_at, kind)
+    pick_kind_in(&SceneIndex::plain(entities), origin, dir, px_at, kind)
 }
 
-/// [`pick_kind`] through a [`PickIndex`] built for the same geometry.
+/// [`pick_kind`] through a [`SceneIndex`]. Something found in a group's
+/// copy is the group; outside the group being edited, nothing.
 pub fn pick_kind_in(
-    index: &PickIndex,
-    bvh: &FaceBvh,
+    scene: &SceneIndex,
     origin: DVec3,
     dir: DVec3,
     px_at: impl Fn(f64) -> f64,
     kind: SelectKind,
 ) -> Option<Pickable> {
     match kind {
-        SelectKind::Vertices => {
-            pick_vertex_in(&index.vertices, bvh, origin, dir, px_at).map(Pickable::Vertex)
-        }
-        SelectKind::Edges => match pick_click_in(&index.edges, bvh, origin, dir, px_at) {
+        SelectKind::Vertices => pick_vertex_in(scene, origin, dir, px_at).map(Pickable::Vertex),
+        SelectKind::Edges => match pick_click_in(scene, origin, dir, px_at) {
             Some(Pickable::Edge(e)) => Some(Pickable::Edge(e)),
             _ => None,
         },
-        SelectKind::Faces => bvh.ray_cast(origin, dir).map(|h| Pickable::Face(h.face)),
+        SelectKind::Faces => scene
+            .ray_cast(origin, dir)
+            .and_then(|h| scene.resolve(h.copy, Pickable::Face(h.face))),
     }
 }
 
-/// The vertex nearest the cursor ray within [`VERTEX_PICK_PX`], not hidden
-/// behind a face.
+/// The vertex of `entities` nearest the cursor ray within
+/// [`VERTEX_PICK_PX`], not hidden behind a face.
 pub fn pick_vertex(
     entities: &Entities,
-    bvh: &FaceBvh,
     origin: DVec3,
     dir: DVec3,
     px_at: impl Fn(f64) -> f64,
 ) -> Option<VertexId> {
-    pick_vertex_in(&SegmentBvh::vertices(entities), bvh, origin, dir, px_at)
+    pick_vertex_in(&SceneIndex::plain(entities), origin, dir, px_at)
 }
 
-/// [`pick_vertex`] through a vertex index built for the same geometry.
+/// [`pick_vertex`] through a [`SceneIndex`]: the open context's own
+/// vertices, hidden behind any face, a group's too.
 pub fn pick_vertex_in(
-    vertices: &SegmentBvh<VertexId>,
-    bvh: &FaceBvh,
+    scene: &SceneIndex,
     origin: DVec3,
     dir: DVec3,
     px_at: impl Fn(f64) -> f64,
 ) -> Option<VertexId> {
-    let far = bvh.ray_cast(origin, dir).map_or(1e12, |h| h.t);
+    let vertices: &SegmentBvh<VertexId> = scene.vertices();
+    let far = scene.ray_cast(origin, dir).map_or(1e12, |h| h.t);
     let mut best: Option<(f64, VertexId)> = None;
     let radius = |t: f64| VERTEX_PICK_PX * px_at(t);
     vertices.near_ray(origin, dir, far, radius, |p, _, v| {
@@ -125,60 +105,70 @@ pub fn pick_rect_vertices(
     b: DVec2,
     project: impl Fn(DVec3) -> Option<DVec2>,
 ) -> Vec<Pickable> {
-    let (min, max) = (a.min(b), a.max(b));
+    pick_shape_vertices(entities, &Shape::rect(a, b), project)
+}
+
+/// The vertices inside `shape`.
+pub fn pick_shape_vertices(
+    entities: &Entities,
+    shape: &Shape,
+    project: impl Fn(DVec3) -> Option<DVec2>,
+) -> Vec<Pickable> {
     entities
         .vertex_ids()
         .filter(|v| {
             entities
                 .vertex(*v)
                 .and_then(|x| project(x.position()))
-                .is_some_and(|p| p.cmpge(min).all() && p.cmple(max).all())
+                .is_some_and(|p| shape.contains(p))
         })
         .map(Pickable::Vertex)
         .collect()
 }
 
-/// Picks the entity under the cursor.
+/// Picks the entity under the cursor in `entities` alone.
 ///
 /// `origin`/`dir` is the cursor ray; `px_at(t)` is the world size of one
 /// pixel at distance `t` along it.
 pub fn pick_click(
     entities: &Entities,
-    bvh: &FaceBvh,
     origin: DVec3,
     dir: DVec3,
     px_at: impl Fn(f64) -> f64,
 ) -> Option<Pickable> {
-    pick_click_in(&SegmentBvh::edges(entities), bvh, origin, dir, px_at)
+    pick_click_in(&SceneIndex::plain(entities), origin, dir, px_at)
 }
 
-/// [`pick_click`] through an edge index built for the same geometry.
+/// [`pick_click`] through a [`SceneIndex`]: the nearest edge or face, in
+/// the open context or a group's copy. Something in a copy is the group;
+/// outside the group being edited, nothing.
 pub fn pick_click_in(
-    edges: &SegmentBvh<EdgeId>,
-    bvh: &FaceBvh,
+    scene: &SceneIndex,
     origin: DVec3,
     dir: DVec3,
     px_at: impl Fn(f64) -> f64,
 ) -> Option<Pickable> {
-    let face_hit = bvh.ray_cast(origin, dir);
+    let face_hit = scene.ray_cast(origin, dir);
     let far = face_hit.map_or(1e12, |h| h.t);
     let ray_end = origin + dir * 1e12;
-    let mut best: Option<(f64, Pickable)> = None;
+    let mut best: Option<(f64, Option<u32>, EdgeId)> = None;
     let radius = |t: f64| EDGE_PICK_PX * px_at(t);
-    edges.near_ray(origin, dir, far, radius, |a, b, e| {
+    scene.edges_near(origin, dir, far, radius, |a, b, copy, e| {
         let (s, _, on_ray, on_edge) = closest_points_segments(origin, ray_end, a, b);
         let t = s * 1e12;
         let tolerance = EDGE_PICK_PX * px_at(t);
         // Allow an edge lying on the hit face (same depth) but not behind it.
         if on_ray.distance(on_edge) <= tolerance
             && t <= far + tolerance
-            && best.is_none_or(|(bt, _)| t < bt)
+            && best.is_none_or(|(bt, _, _)| t < bt)
         {
-            best = Some((t, Pickable::Edge(e)));
+            best = Some((t, copy, e));
         }
     });
-    best.map(|(_, p)| p)
-        .or(face_hit.map(|h| Pickable::Face(h.face)))
+    match best {
+        Some((_, copy, e)) => scene.resolve(copy, Pickable::Edge(e)),
+        None => face_hit.and_then(|h| scene.resolve(h.copy, Pickable::Face(h.face))),
+    }
 }
 
 /// Entities selected by a drag rectangle with corners `a` and `b` (screen px).
@@ -190,8 +180,91 @@ pub fn pick_rect(
     crossing: bool,
     project: impl Fn(DVec3) -> Option<DVec2>,
 ) -> Vec<Pickable> {
-    let (min, max) = (a.min(b), a.max(b));
-    let inside = |p: Option<DVec2>| p.is_some_and(|p| p.cmpge(min).all() && p.cmple(max).all());
+    pick_shape(entities, &Shape::rect(a, b), crossing, project)
+}
+
+/// A selection shape on screen (px, y down): a box, a lasso or a circle.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    /// An axis-aligned box.
+    Rect {
+        /// Its lower corner.
+        min: DVec2,
+        /// Its upper corner.
+        max: DVec2,
+    },
+    /// A closed lasso; inside by the even-odd rule.
+    Lasso(Vec<DVec2>),
+    /// A circle.
+    Circle {
+        /// Its centre.
+        centre: DVec2,
+        /// Its radius.
+        radius: f64,
+    },
+}
+
+impl Shape {
+    /// The box with corners `a` and `b`.
+    pub fn rect(a: DVec2, b: DVec2) -> Self {
+        Self::Rect {
+            min: a.min(b),
+            max: a.max(b),
+        }
+    }
+
+    /// Whether `p` lies inside.
+    pub fn contains(&self, p: DVec2) -> bool {
+        match self {
+            Self::Rect { min, max } => p.cmpge(*min).all() && p.cmple(*max).all(),
+            Self::Lasso(poly) => poly.len() >= 3 && point_in_polygon(p, poly),
+            Self::Circle { centre, radius } => p.distance(*centre) <= *radius,
+        }
+    }
+
+    /// Whether segment `p–q` crosses the shape's outline.
+    fn crosses(&self, p: DVec2, q: DVec2) -> bool {
+        match self {
+            Self::Rect { min, max } => segment_hits_rect(p, q, *min, *max),
+            Self::Lasso(poly) => {
+                let n = poly.len();
+                n >= 2 && (0..n).any(|i| segments_cross(p, q, poly[i], poly[(i + 1) % n]))
+            }
+            Self::Circle { centre, radius } => segment_distance(*centre, p, q) <= *radius,
+        }
+    }
+
+    /// A point of the shape, for telling whether it lies inside a face.
+    fn sample(&self) -> Option<DVec2> {
+        match self {
+            Self::Rect { min, max } => Some((*min + *max) * 0.5),
+            Self::Lasso(poly) => poly.first().copied(),
+            Self::Circle { centre, .. } => Some(*centre),
+        }
+    }
+}
+
+/// Whether a lasso drawn through `points` (screen px, y down) runs
+/// counterclockwise as seen on screen: then it takes what lies wholly
+/// inside (a window); clockwise, what it touches (a crossing).
+pub fn lasso_is_window(points: &[DVec2]) -> bool {
+    let n = points.len();
+    let twice_area: f64 = (0..n)
+        .map(|i| points[i].perp_dot(points[(i + 1) % n]))
+        .sum();
+    // With y down, a turn counterclockwise on screen has a negative area.
+    twice_area < 0.0
+}
+
+/// Entities `shape` selects: with `crossing`, anything it touches;
+/// otherwise only what lies wholly inside.
+pub fn pick_shape(
+    entities: &Entities,
+    shape: &Shape,
+    crossing: bool,
+    project: impl Fn(DVec3) -> Option<DVec2>,
+) -> Vec<Pickable> {
+    let inside = |p: Option<DVec2>| p.is_some_and(|p| shape.contains(p));
     let mut out = Vec::new();
     for e in entities.edge_ids() {
         let Some((p, q)) = entities.edge_points(e) else {
@@ -201,7 +274,7 @@ pub fn pick_rect(
         let hit = if crossing {
             inside(sp)
                 || inside(sq)
-                || matches!((sp, sq), (Some(x), Some(y)) if segment_hits_rect(x, y, min, max))
+                || matches!((sp, sq), (Some(x), Some(y)) if shape.crosses(x, y))
         } else {
             inside(sp) && inside(sq)
         };
@@ -221,10 +294,12 @@ pub fn pick_rect(
         let hit = if crossing {
             let n = pts.len();
             pts.iter().any(|p| inside(*p))
-                || (0..n).any(|i| matches!((pts[i], pts[(i + 1) % n]), (Some(x), Some(y)) if segment_hits_rect(x, y, min, max)))
+                || (0..n).any(|i| matches!((pts[i], pts[(i + 1) % n]), (Some(x), Some(y)) if shape.crosses(x, y)))
                 || {
                     let poly: Option<Vec<DVec2>> = pts.iter().copied().collect();
-                    poly.is_some_and(|poly| point_in_polygon((min + max) * 0.5, &poly))
+                    poly.is_some_and(|poly| {
+                        shape.sample().is_some_and(|c| point_in_polygon(c, &poly))
+                    })
                 }
         } else {
             pts.iter().all(|p| inside(*p))
@@ -234,6 +309,18 @@ pub fn pick_rect(
         }
     }
     out
+}
+
+/// The distance from `c` to segment `p–q`.
+fn segment_distance(c: DVec2, p: DVec2, q: DVec2) -> f64 {
+    let d = q - p;
+    let len2 = d.length_squared();
+    let t = if len2 > 0.0 {
+        ((c - p).dot(d) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    c.distance(p + d * t)
 }
 
 /// Whether segment `p–q` crosses any side of the axis-aligned rectangle.
@@ -273,6 +360,70 @@ mod tests {
         Some(DVec2::new(p.x * 10.0, -p.y * 10.0))
     }
 
+    #[test]
+    fn a_lasso_takes_by_its_direction_and_a_circle_what_it_touches() {
+        let m = square();
+        // Screen: the square spans x 0..100, y -100..0.
+        let ccw_on_screen = vec![
+            DVec2::new(-10.0, 10.0),
+            DVec2::new(110.0, 10.0),
+            DVec2::new(110.0, -110.0),
+            DVec2::new(-10.0, -110.0),
+        ];
+        // Left, right along the bottom, then up: anticlockwise as seen.
+        assert!(lasso_is_window(&ccw_on_screen));
+        let mut cw = ccw_on_screen.clone();
+        cw.reverse();
+        assert!(!lasso_is_window(&cw));
+        let around = Shape::Lasso(ccw_on_screen);
+        let all = pick_shape(&m, &around, false, top);
+        assert_eq!(
+            all.iter()
+                .filter(|p| matches!(p, Pickable::Edge(_)))
+                .count(),
+            4
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|p| matches!(p, Pickable::Face(_)))
+                .count(),
+            1
+        );
+        // A small lasso over one corner: window takes nothing, crossing
+        // the two edges at it and the face.
+        let corner = Shape::Lasso(vec![
+            DVec2::new(-5.0, 5.0),
+            DVec2::new(5.0, 5.0),
+            DVec2::new(5.0, -5.0),
+            DVec2::new(-5.0, -5.0),
+        ]);
+        assert!(pick_shape(&m, &corner, false, top).is_empty());
+        let touched = pick_shape(&m, &corner, true, top);
+        assert_eq!(
+            touched
+                .iter()
+                .filter(|p| matches!(p, Pickable::Edge(_)))
+                .count(),
+            2
+        );
+        assert!(touched.iter().any(|p| matches!(p, Pickable::Face(_))));
+        assert_eq!(pick_shape_vertices(&m, &corner, top).len(), 1);
+        // A circle in the face's middle touches the face only.
+        let mid = Shape::Circle {
+            centre: DVec2::new(50.0, -50.0),
+            radius: 10.0,
+        };
+        let c = pick_shape(&m, &mid, true, top);
+        assert_eq!(c.len(), 1);
+        assert!(matches!(c[0], Pickable::Face(_)));
+        // On an edge: the edge and the face.
+        let edge = Shape::Circle {
+            centre: DVec2::new(50.0, 3.0),
+            radius: 5.0,
+        };
+        assert_eq!(pick_shape(&m, &edge, true, top).len(), 2);
+    }
+
     fn square() -> Entities {
         let mut m = Entities::new();
         m.add_polyline(
@@ -291,28 +442,23 @@ mod tests {
     #[test]
     fn click_prefers_edge_near_cursor_then_face() {
         let m = square();
-        let bvh = FaceBvh::build(&m);
         let px = |_t: f64| 0.1; // 0.1 mm per pixel
         // 0.3 mm (3 px) from the bottom edge: the edge.
-        let near_edge = pick_click(&m, &bvh, v(5.0, 0.3, 50.0), -DVec3::Z, px);
+        let near_edge = pick_click(&m, v(5.0, 0.3, 50.0), -DVec3::Z, px);
         assert!(matches!(near_edge, Some(Pickable::Edge(_))));
         // Middle of the face: the face.
-        let mid = pick_click(&m, &bvh, v(5.0, 5.0, 50.0), -DVec3::Z, px);
+        let mid = pick_click(&m, v(5.0, 5.0, 50.0), -DVec3::Z, px);
         assert!(matches!(mid, Some(Pickable::Face(_))));
         // Outside everything.
-        assert_eq!(
-            pick_click(&m, &bvh, v(50.0, 50.0, 50.0), -DVec3::Z, px),
-            None
-        );
+        assert_eq!(pick_click(&m, v(50.0, 50.0, 50.0), -DVec3::Z, px), None);
     }
 
     #[test]
     fn each_mode_picks_only_its_kind() {
         let m = square();
-        let bvh = FaceBvh::build(&m);
         let px = |_t: f64| 0.1;
         let corner = v(0.5, 0.3, 50.0);
-        let pick = |at, kind| pick_kind(&m, &bvh, at, -DVec3::Z, px, kind);
+        let pick = |at, kind| pick_kind(&m, at, -DVec3::Z, px, kind);
         // Near a corner: a vertex, an edge, or the face beneath.
         assert!(matches!(
             pick(corner, SelectKind::Vertices),
@@ -339,8 +485,7 @@ mod tests {
         let mut m = square();
         // A line 5 mm below the square, under the cursor.
         m.add_line(v(-5.0, 5.0, -5.0), v(15.0, 5.0, -5.0)).unwrap();
-        let bvh = FaceBvh::build(&m);
-        let hit = pick_click(&m, &bvh, v(5.0, 5.0, 50.0), -DVec3::Z, |_| 0.1);
+        let hit = pick_click(&m, v(5.0, 5.0, 50.0), -DVec3::Z, |_| 0.1);
         assert!(matches!(hit, Some(Pickable::Face(_))));
     }
 

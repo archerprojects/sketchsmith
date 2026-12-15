@@ -1,4 +1,4 @@
-//! SketchSmith — selection | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — selection | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The set of selected vertices, edges, faces, groups and components in the
 //! active context (a group or component is picked whole), plus the
@@ -86,6 +86,9 @@ pub enum SelectMode {
     Toggle,
     /// Shift: remove (Shift switches off).
     Remove,
+    /// Intersect: keep only what is both selected and picked (the shape
+    /// tools' mode, as Blender's).
+    Intersect,
 }
 
 impl SelectMode {
@@ -109,6 +112,9 @@ pub struct Selection {
     order: Vec<VertexId>,
     /// The last item picked that is still selected.
     last: Option<Pickable>,
+    /// The select history (Blender's): items made active by a click, the
+    /// active element last. Only selected items stay in it.
+    history: Vec<Pickable>,
 }
 
 impl Selection {
@@ -192,6 +198,7 @@ impl Selection {
         self.items.clear();
         self.order.clear();
         self.last = None;
+        self.history.clear();
     }
 
     /// Combines `picked` with the selection according to `mode`. With
@@ -218,6 +225,9 @@ impl Selection {
                     }
                 }
             }
+            SelectMode::Intersect => {
+                self.items.retain(|p| picked.contains(p));
+            }
         }
         // Keep the pick order: vertices still selected stay where they
         // were, newly selected ones follow in the order given.
@@ -239,6 +249,25 @@ impl Selection {
         } else if self.last.is_some_and(|p| !self.items.contains(&p)) {
             self.last = None;
         }
+        let items = &self.items;
+        self.history.retain(|p| items.contains(p));
+    }
+
+    /// The active element: the item most recently made active that is
+    /// still selected. Taking it out of the selection
+    /// makes the one made active before it active.
+    pub fn active(&self) -> Option<Pickable> {
+        self.history.last().copied()
+    }
+
+    /// Makes `item` (selected) the active element, taking it out of the
+    /// history and storing it again, as Blender's add pick does.
+    pub fn make_active(&mut self, item: Pickable) {
+        if !self.items.contains(&item) {
+            return;
+        }
+        self.history.retain(|p| *p != item);
+        self.history.push(item);
     }
 
     /// Drops entities that no longer exist (after erase, undo or a new document).
@@ -252,6 +281,7 @@ impl Selection {
         });
         let items = &self.items;
         self.order.retain(|v| items.contains(&Pickable::Vertex(*v)));
+        self.history.retain(|p| items.contains(p));
         if self.last.is_some_and(|p| !self.items.contains(&p)) {
             self.last = None;
         }
@@ -614,6 +644,31 @@ impl Entities {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_active_element_follows_the_history() {
+        use crate::ids::Key;
+        let v = |n| Pickable::Vertex(VertexId::from_raw(n));
+        let mut s = Selection::new();
+        s.apply([v(1)], SelectMode::Replace);
+        s.make_active(v(1));
+        s.apply([v(2)], SelectMode::Add);
+        s.make_active(v(2));
+        assert_eq!(s.active(), Some(v(2)));
+        // Ctrl+click on one already selected makes it active again.
+        s.apply([v(1)], SelectMode::Add);
+        s.make_active(v(1));
+        assert_eq!(s.active(), Some(v(1)));
+        // Shift+click on the active one: the one before becomes active.
+        s.apply([v(1)], SelectMode::Remove);
+        assert_eq!(s.active(), Some(v(2)));
+        // An item not selected cannot be made active; clearing empties it.
+        s.make_active(v(9));
+        assert_eq!(s.active(), Some(v(2)));
+        s.clear();
+        assert_eq!(s.active(), None);
+    }
+
     use super::*;
     use smith_geom::DVec3;
 

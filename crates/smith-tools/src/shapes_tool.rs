@@ -1,4 +1,4 @@
-//! SketchSmith — Shapes tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Shapes tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Click where a shape stands: on a face it stands out of the face, else on
 //! the drawing axes. Ctrl (a tap) steps through Box, Cylinder, Cone, Sphere

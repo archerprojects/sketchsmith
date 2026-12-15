@@ -1,4 +1,4 @@
-//! SketchSmith — glTF reading | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — glTF reading | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Reads another program's glTF 2.0 file, `.gltf` (JSON) or `.glb` (the
 //! binary container), into groups:
@@ -34,7 +34,10 @@ use gltf_json as gj;
 use gltf_json::validation::Checked::Valid;
 use smith_model::{Material, Texture};
 
-use super::{ImportGroup, ImportOptions, Imported, Polygon, split, url_path};
+use super::{
+    ImportGroup, ImportOptions, Imported, MAX_COPIES, Polygon, Sidecar, sidecar, sidecar_or_beside,
+    split, url_path,
+};
 use crate::error::IoError;
 
 /// Reads the glTF `path`.
@@ -54,11 +57,30 @@ pub(super) fn read_gltf(path: &Path, options: &ImportOptions) -> Result<Imported
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut reader = Gltf::new(&root, dir, bin, options)?;
     let mut groups = Vec::new();
-    for n in reader.scene_nodes() {
+    let tops = reader.scene_nodes();
+    if reader.visits > MAX_COPIES {
+        return Err(super::too_many_copies());
+    }
+    reader.visits = 0;
+    for n in tops {
         if let Some(g) = reader.node(n, 0, DMat4::IDENTITY, DMat4::IDENTITY) {
             groups.push(reader.shells(g));
         }
     }
+    if reader.visits > MAX_COPIES {
+        return Err(super::too_many_copies());
+    }
+    if reader.too_large.get() {
+        return Err(IoError::Limit(format!(
+            "a data block in this file holds over {} numbers, too many to import",
+            super::grouped(MAX_VALUES)
+        )));
+    }
+    let (suite_shared, suite_newer) = crate::native::suite_of(
+        root.extensions
+            .as_ref()
+            .and_then(|e| e.others.get(crate::native::SUITE)),
+    );
     Ok(Imported {
         name: stem,
         groups,
@@ -70,8 +92,19 @@ pub(super) fn read_gltf(path: &Path, options: &ImportOptions) -> Result<Imported
         missing: reader.missing,
         skipped: reader.skipped,
         compressed: reader.compressed.len(),
+        outside: reader.outside,
+        too_deep: reader.too_deep,
+        suite_shared,
+        suite_newer,
         ..Imported::default()
     })
+}
+
+/// The `SUITE_shared` object among an element's extensions.
+fn suite(
+    others: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    others?.get(crate::native::SUITE)?.as_object()
 }
 
 /// Reading one file: its data, and what has been gathered.
@@ -98,10 +131,23 @@ struct Gltf<'a> {
     compressed: Vec<usize>,
     points: usize,
     skipped: usize,
+    /// Images named outside the file's folder, not read.
+    outside: usize,
+    /// Nodes deeper than the nesting limit, skipped.
+    too_deep: usize,
+    /// Nodes walked so far, against [`MAX_COPIES`].
+    visits: usize,
+    /// A data block over [`MAX_VALUES`] was met.
+    too_large: std::cell::Cell<bool>,
 }
 
 /// The deepest nesting followed, so a file cannot loop forever.
 const MAX_DEPTH: usize = 64;
+
+/// The most numbers one data block (accessor) may hold: far above any real
+/// model's, and a file declaring more is refused before anything is set
+/// aside for it.
+const MAX_VALUES: usize = 50_000_000;
 
 /// Extensions that compress a primitive's data, which cannot be read.
 const DRACO: &str = "KHR_draco_mesh_compression";
@@ -121,8 +167,20 @@ impl<'a> Gltf<'a> {
                 None => None,
                 Some(uri) if uri.starts_with("data:") => data_uri(uri),
                 Some(uri) => {
-                    let file = url_path(uri);
-                    Some(std::fs::read(dir.join(&file)).map_err(|e| {
+                    let file = url_path(uri).replace('\\', "/");
+                    let Sidecar::Found(found) = sidecar(dir, &file) else {
+                        if sidecar(dir, &file) == Sidecar::Outside {
+                            return Err(IoError::Limit(format!(
+                                "its data file {file} is outside the model's folder, so it \
+                                 is not read"
+                            )));
+                        }
+                        return Err(IoError::Os(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("its data file {file} could not be read"),
+                        )));
+                    };
+                    Some(std::fs::read(found).map_err(|e| {
                         IoError::Os(std::io::Error::new(
                             e.kind(),
                             format!("its data file {file} could not be read"),
@@ -154,6 +212,10 @@ impl<'a> Gltf<'a> {
             compressed: Vec::new(),
             points: 0,
             skipped: 0,
+            outside: 0,
+            too_deep: 0,
+            visits: 0,
+            too_large: std::cell::Cell::new(false),
         })
     }
 
@@ -186,6 +248,10 @@ impl<'a> Gltf<'a> {
             };
             if depth > MAX_DEPTH {
                 continue;
+            }
+            self.visits += 1;
+            if self.visits > MAX_COPIES {
+                break;
             }
             if let Some(m) = node.mesh {
                 *self.uses.entry(m.value()).or_default() += 1;
@@ -225,6 +291,11 @@ impl<'a> Gltf<'a> {
     fn node(&mut self, n: usize, depth: usize, above: DMat4, placed: DMat4) -> Option<ImportGroup> {
         let node = self.root.nodes.get(n)?;
         if depth > MAX_DEPTH {
+            self.too_deep += 1;
+            return None;
+        }
+        self.visits += 1;
+        if self.visits > MAX_COPIES {
             return None;
         }
         let world = above * self.model_transform(Self::file_transform(node));
@@ -238,6 +309,10 @@ impl<'a> Gltf<'a> {
                 .or_else(|| mesh.and_then(|m| self.root.meshes.get(m)?.name.clone()))
                 .unwrap_or_else(|| format!("Node {}", n + 1)),
             transform: placed.inverse() * at,
+            // The part's suite material profile (SUITE_FORMAT §2).
+            profile: suite(node.extensions.as_ref().map(|e| &e.others))
+                .and_then(|s| s.get("profile")?.as_u64())
+                .and_then(|p| u32::try_from(p).ok()),
             ..ImportGroup::default()
         };
         if node.camera.is_some() {
@@ -336,6 +411,17 @@ impl<'a> Gltf<'a> {
         let Some(mesh) = self.root.meshes.get(m) else {
             return;
         };
+        // Its locked vertex groups (SUITE_FORMAT §3).
+        if let Some(names) = suite(mesh.extensions.as_ref().map(|e| &e.others))
+            .and_then(|s| s.get("locked_groups")?.as_array())
+        {
+            for n in names.iter().filter_map(serde_json::Value::as_str) {
+                let n = n.trim_start_matches('_');
+                if !n.is_empty() && !g.locked_groups.iter().any(|x| x == n) {
+                    g.locked_groups.push(n.to_owned());
+                }
+            }
+        }
         for prim in &mesh.primitives {
             if self.is_compressed(prim) {
                 if !self.compressed.contains(&m) {
@@ -364,6 +450,31 @@ impl<'a> Gltf<'a> {
                 },
                 None => (0..positions.len()).collect(),
             };
+            // Vertex groups: each `_name` attribute of one value per point
+            // (Blender's custom point attributes; MeshForge and SculptWerks
+            // write them so). A point of weight above 0 is in the group;
+            // the name loses its leading underscores.
+            for (semantic, a) in &prim.attributes {
+                let Valid(gj::mesh::Semantic::Extras(raw)) = semantic else {
+                    continue;
+                };
+                let name = raw.trim_start_matches('_');
+                if name.is_empty() {
+                    continue;
+                }
+                let Some(values) = self.accessor(a.value()) else {
+                    continue;
+                };
+                if values.first().is_none_or(|v| v.len() != 1) {
+                    continue;
+                }
+                for (p, w) in positions.iter().zip(&values) {
+                    let w = w[0] as f32;
+                    if w.is_finite() && w > 0.0 {
+                        g.weights.push((*p, vec![(name.to_owned(), w.min(1.0))]));
+                    }
+                }
+            }
             let material = prim.material.and_then(|x| self.material(x.value()));
             // The texture coordinates the material's image uses; glTF's v
             // runs down the image, the model's up.
@@ -498,13 +609,14 @@ impl<'a> Gltf<'a> {
             }
             (Some(uri), _) => {
                 let file = url_path(uri).replace('\\', "/");
-                let found = [
-                    Some(self.dir.join(&file)),
-                    Path::new(&file).file_name().map(|f| self.dir.join(f)),
-                ]
-                .into_iter()
-                .flatten()
-                .find_map(|p| std::fs::read(p).ok());
+                let found = match sidecar_or_beside(self.dir, &file) {
+                    Sidecar::Found(p) => std::fs::read(p).ok(),
+                    Sidecar::Outside => {
+                        self.outside += 1;
+                        return None;
+                    }
+                    Sidecar::Missing => None,
+                };
                 (file, found)
             }
             (None, Some(v)) => (
@@ -544,11 +656,38 @@ impl<'a> Gltf<'a> {
         };
         let n = kind.multiplicity();
         let count = acc.count.0 as usize;
+        if count.checked_mul(n).is_none_or(|v| v > MAX_VALUES) {
+            self.too_large.set(true);
+            return None;
+        }
+        // The data must hold every element before anything is set aside.
+        let view = match acc.buffer_view {
+            Some(v) => {
+                let (bytes, stride) = self.view(v.value())?;
+                let offset = acc.byte_offset.map_or(0, |o| o.0 as usize);
+                let stride = stride.unwrap_or(n * ct.size());
+                let end = match count.checked_sub(1) {
+                    None => offset,
+                    Some(last) => last
+                        .checked_mul(stride)?
+                        .checked_add(offset)?
+                        .checked_add(n * ct.size())?,
+                };
+                if end > bytes.len() {
+                    return None;
+                }
+                Some((bytes, offset, stride))
+            }
+            None => None,
+        };
+        if let Some(s) = &acc.sparse {
+            let sc = s.count.0 as usize;
+            if sc > count {
+                return None;
+            }
+        }
         let mut out = vec![vec![0.0; n]; count];
-        if let Some(v) = acc.buffer_view {
-            let (bytes, stride) = self.view(v.value())?;
-            let offset = acc.byte_offset.map_or(0, |o| o.0 as usize);
-            let stride = stride.unwrap_or(n * ct.size());
+        if let Some((bytes, offset, stride)) = view {
             for (i, e) in out.iter_mut().enumerate() {
                 let at = offset + i * stride;
                 for (c, x) in e.iter_mut().enumerate() {
@@ -714,6 +853,445 @@ mod tests {
 
     fn f32s(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// A one-triangle glTF in `d`, its nodes, accessor and buffer as given.
+    fn triangle_file(
+        d: &std::path::Path,
+        nodes: &str,
+        accessor: &str,
+        buffer: &str,
+    ) -> std::path::PathBuf {
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],
+            "nodes":{nodes},
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}}}}]}}],
+            "accessors":[{accessor}],
+            "bufferViews":[{{"buffer":0,"byteLength":36}}],
+            "buffers":[{buffer}]}}"#
+        );
+        let path = d.join("m.gltf");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    fn embedded() -> String {
+        let data = f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        format!(
+            r#"{{"byteLength":36,"uri":"data:application/octet-stream;base64,{}"}}"#,
+            encode(&data)
+        )
+    }
+
+    const POSITIONS: &str = r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}"#;
+
+    #[test]
+    fn a_huge_declared_count_is_refused_before_anything_is_set_aside() {
+        let d = dir("huge");
+        let path = triangle_file(
+            &d,
+            r#"[{"mesh":0}]"#,
+            r#"{"bufferView":0,"componentType":5126,"count":4000000000,"type":"VEC3"}"#,
+            &embedded(),
+        );
+        let r = read_import(&path, ImportFormat::Gltf, &options());
+        assert!(matches!(r, Err(IoError::Limit(_))), "{r:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn data_running_past_its_buffer_is_skipped_without_a_panic() {
+        let d = dir("overrun");
+        for acc in [
+            r#"{"bufferView":0,"byteOffset":4294967000,"componentType":5126,"count":3,"type":"VEC3"}"#,
+            r#"{"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"}"#,
+            r#"{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",
+                "sparse":{"count":9,"indices":{"bufferView":0,"componentType":5125},
+                "values":{"bufferView":0}}}"#,
+        ] {
+            let path = triangle_file(&d, r#"[{"mesh":0}]"#, acc, &embedded());
+            let imported = read_import(&path, ImportFormat::Gltf, &options()).unwrap();
+            assert!(imported.groups.iter().all(|g| g.polygons.is_empty()));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_data_file_outside_the_models_folder_is_not_read() {
+        let root = dir("outside-bin");
+        let d = root.join("model");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(root.join("data.bin"), f32s(&[0.0; 9])).unwrap();
+        for uri in ["../data.bin", "%2E%2E/data.bin", "/etc/hostname"] {
+            let path = triangle_file(
+                &d,
+                r#"[{"mesh":0}]"#,
+                POSITIONS,
+                &format!(r#"{{"byteLength":36,"uri":"{uri}"}}"#),
+            );
+            let r = read_import(&path, ImportFormat::Gltf, &options());
+            assert!(matches!(r, Err(IoError::Limit(_))), "{uri}: {r:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copies_of_copies_past_the_limit_are_refused() {
+        let d = dir("copies");
+        // 30 levels, each holding the next twice: over a billion copies.
+        let mut nodes: Vec<String> = (0..30)
+            .map(|i| format!(r#"{{"children":[{},{}]}}"#, i + 1, i + 1))
+            .collect();
+        nodes.push(r#"{"mesh":0}"#.into());
+        let path = triangle_file(
+            &d,
+            &format!("[{}]", nodes.join(",")),
+            POSITIONS,
+            &embedded(),
+        );
+        let r = read_import(&path, ImportFormat::Gltf, &options());
+        assert!(matches!(r, Err(IoError::Limit(_))), "{r:?}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_reported_not_silently_dropped() {
+        let d = dir("deep");
+        let mut nodes: Vec<String> = (0..70)
+            .map(|i| format!(r#"{{"children":[{}]}}"#, i + 1))
+            .collect();
+        nodes.push(r#"{"mesh":0}"#.into());
+        let path = triangle_file(
+            &d,
+            &format!("[{}]", nodes.join(",")),
+            POSITIONS,
+            &embedded(),
+        );
+        let imported = read_import(&path, ImportFormat::Gltf, &options()).unwrap();
+        assert!(imported.too_deep > 0);
+        let (_, _, report) = placed(&imported);
+        assert!(
+            report
+                .lines()
+                .iter()
+                .any(|l| l.contains("Nested Deeper Than 64 Levels Skipped")),
+            "{:?}",
+            report.lines()
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn vertex_groups_go_round_through_an_export() {
+        let mut doc = Document::new();
+        doc.transaction("Square", |d| {
+            let e = d.root_mut();
+            let c = [
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(40.0, 0.0, 0.0),
+                DVec3::new(40.0, 20.0, 0.0),
+                DVec3::new(0.0, 20.0, 0.0),
+            ];
+            for i in 0..4 {
+                e.add_line(c[i], c[(i + 1) % 4])?;
+            }
+            let seat = e.add_vertex_group("valve seat");
+            let all = e.add_vertex_group("All");
+            let a = e.find_vertex(c[0]).ok_or(ModelError::NoSuchEntity)?;
+            let b = e.find_vertex(c[1]).ok_or(ModelError::NoSuchEntity)?;
+            e.assign_to_vertex_group(seat, &[a], 0.25);
+            e.assign_to_vertex_group(seat, &[b], 1.0);
+            let vs: Vec<_> = e.vertex_ids().collect();
+            e.assign_to_vertex_group(all, &vs, 0.5);
+            Ok(())
+        })
+        .unwrap();
+        let d = dir("groups");
+        let path = d.join("seat.gltf");
+        crate::export::write_gltf(&path, &doc, crate::export::Scope::Model).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"_valve seat\"") && json.contains("\"_All\""));
+
+        let imported = read_import(&path, ImportFormat::Gltf, &options()).unwrap();
+        let (back, _, _) = placed(&imported);
+        // Somewhere inside the import: one context holding both groups.
+        let e = back
+            .definition_ids()
+            .filter_map(|id| back.definition_entities(id))
+            .find(|e| e.vertex_group_count() == 2)
+            .expect("groups imported");
+        let seat = e.vertex_group_by_name("valve seat").unwrap();
+        let all = e.vertex_group_by_name("All").unwrap();
+        assert_eq!(e.vertex_group_size(seat), 2);
+        assert_eq!(e.vertex_group_size(all), 4);
+        // The square comes in standing in its group (the turn to Z up is
+        // the group's placement): its first side runs along X at the origin.
+        let weight_at = |x: f64, g| {
+            e.vertex_ids()
+                .find(|v| {
+                    let p = e.vertex(*v).unwrap().position();
+                    (p.x - x).abs() < 1e-3 && p.y.abs() < 1e-3 && p.z.abs() < 1e-3
+                })
+                .and_then(|v| e.vertex(v).unwrap().weight(g))
+        };
+        assert_eq!(weight_at(0.0, seat), Some(0.25));
+        assert_eq!(weight_at(40.0, seat), Some(1.0));
+        assert_eq!(weight_at(0.0, all), Some(0.5));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// The names of `doc`'s suite profiles, in order.
+    fn profile_names(doc: &Document) -> Vec<String> {
+        let root: serde_json::Value =
+            serde_json::from_str(doc.suite_shared().unwrap_or("{}")).unwrap();
+        root["profiles"]
+            .as_array()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| p["name"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The profile name each group or component in `doc` uses.
+    fn used_profiles(doc: &Document) -> Vec<String> {
+        let names = profile_names(doc);
+        std::iter::once(doc.root())
+            .chain(
+                doc.definition_ids()
+                    .filter_map(|id| doc.definition_entities(id)),
+            )
+            .flat_map(|e| {
+                e.instance_ids()
+                    .filter_map(|i| e.instance(i)?.profile)
+                    .collect::<Vec<_>>()
+            })
+            .map(|p| names[p as usize].clone())
+            .collect()
+    }
+
+    #[test]
+    fn suite_locks_and_profiles_go_round_through_an_export() {
+        const ROOT: &str =
+            r#"{"default_profile":null,"profiles":[{"name":"A"},{"name":"B"}],"version":1}"#;
+        let mut doc = Document::new();
+        doc.set_suite_shared(Some(ROOT.into()));
+        doc.transaction("Part", |d| {
+            let part = d.create_definition("Part", smith_model::DefinitionKind::Group);
+            let e = d
+                .definition_entities_mut(part)
+                .ok_or(ModelError::NoSuchEntity)?;
+            let c = [
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(40.0, 0.0, 0.0),
+                DVec3::new(40.0, 20.0, 0.0),
+            ];
+            for i in 0..3 {
+                e.add_line(c[i], c[(i + 1) % 3])?;
+            }
+            let seat = e.add_vertex_group("seat");
+            let free = e.add_vertex_group("free");
+            let vs: Vec<_> = e.vertex_ids().collect();
+            e.assign_to_vertex_group(seat, &vs, 1.0);
+            e.assign_to_vertex_group(free, &vs, 0.5);
+            e.set_vertex_group_locked(seat, true);
+            let i = d.add_instance(None, part, DMat4::IDENTITY, "Part")?;
+            d.root_mut().set_instance_profile(i, Some(1))
+        })
+        .unwrap();
+        let d = dir("suite");
+        let path = d.join("part.gltf");
+        crate::export::write_gltf(&path, &doc, crate::export::Scope::Model).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["extensionsUsed"], serde_json::json!(["SUITE_shared"]));
+        assert!(json.get("extensionsRequired").is_none());
+
+        let imported = read_import(&path, ImportFormat::Gltf, &options()).unwrap();
+        assert_eq!(imported.suite_shared.as_deref(), Some(ROOT));
+        assert!(!imported.suite_newer);
+        let (back, _, _) = placed(&imported);
+        assert_eq!(back.suite_shared(), Some(ROOT));
+        let e = back
+            .definition_ids()
+            .filter_map(|id| back.definition_entities(id))
+            .find(|e| e.vertex_group_count() == 2)
+            .expect("groups imported");
+        let locked = |n| {
+            e.vertex_group(e.vertex_group_by_name(n).unwrap())
+                .unwrap()
+                .locked()
+        };
+        assert!(locked("seat"));
+        assert!(!locked("free"));
+        let profiles: Vec<Option<u32>> = back
+            .definition_ids()
+            .filter_map(|id| back.definition_entities(id))
+            .flat_map(|e| {
+                e.instance_ids()
+                    .filter_map(|i| e.instance(i))
+                    .map(|i| i.profile)
+            })
+            .filter(Option::is_some)
+            .collect();
+        assert_eq!(profiles, [Some(1)]);
+        // A model with other profiles: the file's join them, and the part
+        // keeps profile B at its new place.
+        let mut other = Document::new();
+        other.set_suite_shared(Some(
+            r#"{"default_profile":null,"profiles":[{"name":"C"},{"name":"A"}],"version":1}"#.into(),
+        ));
+        let report = other
+            .transaction("Import", |d| {
+                place(d, None, DMat4::IDENTITY, &imported).map(|(_, r)| r)
+            })
+            .unwrap();
+        assert_eq!(report.profiles_added, 1);
+        assert_eq!(report.lines(), ["1 Suite Profile Added"]);
+        assert_eq!(profile_names(&other), ["C", "A", "B"]);
+        assert_eq!(used_profiles(&other), ["B"]);
+        // Both ways out and back keep the joined table and the part's
+        // profile: the native file and a plain glTF.
+        let file = crate::native::NativeFile {
+            document: other.clone(),
+            view: None,
+            axes: None,
+            present: false,
+        };
+        let bytes = crate::native::write_glb(&file).unwrap();
+        let opened = crate::native::read_glb(&bytes).unwrap().file.document;
+        assert_eq!(profile_names(&opened), ["C", "A", "B"]);
+        assert_eq!(used_profiles(&opened), ["B"]);
+        let plain = d.join("joined.gltf");
+        crate::export::write_gltf(&plain, &other, crate::export::Scope::Model).unwrap();
+        let again = read_import(&plain, ImportFormat::Gltf, &options()).unwrap();
+        let (back, _, _) = placed(&again);
+        assert_eq!(profile_names(&back), ["C", "A", "B"]);
+        assert_eq!(used_profiles(&back), ["B"]);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn a_newer_suite_section_is_warned_of_and_what_is_known_kept() {
+        // A part on profile 1, written out as glTF.
+        let mut doc = Document::new();
+        doc.set_suite_shared(Some(
+            r#"{"default_profile":null,"profiles":[{"name":"A"},{"name":"B"}],"version":1}"#.into(),
+        ));
+        doc.transaction("Part", |d| {
+            let part = d.create_definition("Part", smith_model::DefinitionKind::Group);
+            let e = d
+                .definition_entities_mut(part)
+                .ok_or(ModelError::NoSuchEntity)?;
+            let c = [
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(40.0, 0.0, 0.0),
+                DVec3::new(40.0, 20.0, 0.0),
+            ];
+            for i in 0..3 {
+                e.add_line(c[i], c[(i + 1) % 3])?;
+            }
+            let i = d.add_instance(None, part, DMat4::IDENTITY, "Part")?;
+            d.root_mut().set_instance_profile(i, Some(1))
+        })
+        .unwrap();
+        let d = dir("suite-newer");
+        let path = d.join("part.gltf");
+        crate::export::write_gltf(&path, &doc, crate::export::Scope::Model).unwrap();
+        // As a newer suite would write it: version 2, a root field and a
+        // part field this version does not know.
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json["extensions"]["SUITE_shared"]["version"] = 2.into();
+        json["extensions"]["SUITE_shared"]["future"] = "kept".into();
+        for n in json["nodes"].as_array_mut().unwrap() {
+            if let Some(s) = n.pointer_mut("/extensions/SUITE_shared") {
+                s["future_part"] = 7.into();
+            }
+        }
+        std::fs::write(&path, json.to_string()).unwrap();
+
+        let imported = read_import(&path, ImportFormat::Gltf, &options()).unwrap();
+        assert!(imported.suite_newer);
+        let (model, _, report) = placed(&imported);
+        assert!(report.lines().contains(
+            &"Suite Section From a Newer Version: Settings This Version Does Not Know May Be Lost"
+                .to_owned()
+        ));
+        assert_eq!(used_profiles(&model), ["B"]);
+        let root = |doc: &Document| -> serde_json::Value {
+            serde_json::from_str(doc.suite_shared().unwrap()).unwrap()
+        };
+        assert_eq!(root(&model)["future"], "kept");
+        // Saved and opened: the profiles, the part's profile and the root's
+        // unknown field are kept, and the newer section is still flagged.
+        let file = crate::native::NativeFile {
+            document: model.clone(),
+            view: None,
+            axes: None,
+            present: false,
+        };
+        let opened = crate::native::read_glb(&crate::native::write_glb(&file).unwrap()).unwrap();
+        assert!(opened.suite_newer);
+        let saved = opened.file.document;
+        assert_eq!(profile_names(&saved), ["A", "B"]);
+        assert_eq!(used_profiles(&saved), ["B"]);
+        assert_eq!(root(&saved)["future"], "kept");
+        // Exported again: the same, as the file's root and the part's
+        // profile. The part's unknown field is what is lost.
+        let again = d.join("again.gltf");
+        crate::export::write_gltf(&again, &saved, crate::export::Scope::Model).unwrap();
+        let out: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&again).unwrap()).unwrap();
+        assert_eq!(out["extensions"]["SUITE_shared"]["future"], "kept");
+        let parts: Vec<&serde_json::Value> = out["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n.pointer("/extensions/SUITE_shared"))
+            .collect();
+        assert!(parts.iter().any(|s| s["profile"] == 1));
+        assert!(parts.iter().all(|s| s.get("future_part").is_none()));
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn leading_underscores_are_dropped_and_zero_weights_left_out() {
+        // One triangle with `__Rim`: Blender keeps the `_` a converted
+        // attribute had, so a name can gather more on each trip.
+        let pos = f32s(&[0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.01]);
+        let w = f32s(&[1.0, 0.0, 0.5]);
+        let mut bin = pos.clone();
+        bin.extend(&w);
+        let json = format!(
+            r#"{{"asset": {{"version": "2.0"}},
+  "scenes": [{{"nodes": [0]}}], "scene": 0,
+  "nodes": [{{"mesh": 0, "name": "Tri"}}],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "___Rim": 1}}}}]}}],
+  "accessors": [
+    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+      "min": [0, 0, 0], "max": [0.01, 0, 0.01]}},
+    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "SCALAR"}}],
+  "bufferViews": [
+    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+    {{"buffer": 0, "byteOffset": 36, "byteLength": 12}}],
+  "buffers": [{{"byteLength": 48, "uri": "data:application/octet-stream;base64,{}"}}]}}"#,
+            encode(&bin)
+        );
+        let d = dir("rim");
+        let path = d.join("rim.gltf");
+        std::fs::write(&path, json).unwrap();
+        let imported = read_import(&path, ImportFormat::Gltf, &options()).unwrap();
+        let (back, _, _) = placed(&imported);
+        let e = back
+            .definition_ids()
+            .filter_map(|id| back.definition_entities(id))
+            .find(|e| e.vertex_group_count() == 1)
+            .expect("group imported");
+        let rim = e.vertex_group_by_name("Rim").expect("named Rim");
+        assert_eq!(e.vertex_group_size(rim), 2);
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

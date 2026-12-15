@@ -1,4 +1,4 @@
-//! SketchSmith — editing primitives | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — editing primitives | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The model-level operations the modify tools are built from:
 //!
@@ -471,6 +471,22 @@ impl Entities {
             .get_mut(id)
             .ok_or(ModelError::NoSuchEntity)?
             .name = name.to_string();
+        Ok(())
+    }
+
+    /// Sets the suite material profile group or component `id` uses.
+    ///
+    /// # Errors
+    /// [`ModelError::NoSuchEntity`].
+    pub fn set_instance_profile(
+        &mut self,
+        id: InstanceId,
+        profile: Option<u32>,
+    ) -> Result<(), ModelError> {
+        self.instances
+            .get_mut(id)
+            .ok_or(ModelError::NoSuchEntity)?
+            .profile = profile;
         Ok(())
     }
 

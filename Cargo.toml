@@ -1,5 +1,5 @@
 # SketchSmith — workspace manifest
-# Version 1.0.0 — Thursday 12 November 2026
+# Version 1.1.0 — Tuesday 15 December 2026
 #
 # Dependencies run one way only: smith-geom → smith-model → smith-ops →
 # smith-infer → smith-tools → sketchsmith; smith-io and smith-render sit beside
@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 # egui 0.36 / egui-wgpu 0.36 require Rust 1.95.
 rust-version = "1.95"
@@ -64,14 +64,16 @@ thiserror = "2.0.21"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.8"
 
-# Files. serde_json is held at 1.0.151 (July 2026): 1.0.152–154 were all
-# published within a day of each other in the week before the native format was built; revisit after they age.
+# Files. serde_json is held exactly at 1.0.157 (Tuesday 15 December 2026):
+# the first release fixing RUSTSEC-2026-0649, -0650 (stack overflow parsing
+# untrusted JSON) and -0659; raised by hand, with cargo-deny clean.
 # float_roundtrip: f64 values written to JSON read back bit-identical (exact model data).
-serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
-gltf-json = { version = "1.4.1", features = ["extensions", "names"] }
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+gltf-json = { version = "1.4.1", features = ["extensions", "extras", "names"] }
 # Texture images: PNG and JPEG decoding only (already locked through arboard).
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
-rfd = "0.17.2"
+# The desktop portal (file dialogs, Open With), called over D-Bus.
+zbus = "5.19.0"
 # 3MF packages (zip): deflate and its checksum, both already locked through image.
 flate2 = "1.1.10"
 crc32fast = "1.5.2"

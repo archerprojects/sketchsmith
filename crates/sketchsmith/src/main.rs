@@ -1,6 +1,6 @@
 //! # sketchsmith
 //!
-//! SketchSmith — application entry point | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — application entry point | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Initialises logging and the XDG directories, then hands control to the winit
 //! event loop driven by [`app::App`]. A `.glb` file named on the command line
@@ -20,6 +20,7 @@ mod keymap;
 mod paint_tool;
 mod panel_layout;
 mod paths;
+mod portal;
 mod recent;
 mod scenes;
 mod settings;

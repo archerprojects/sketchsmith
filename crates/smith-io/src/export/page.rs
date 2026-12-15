@@ -1,4 +1,4 @@
-//! SketchSmith — drawing pages | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — drawing pages | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Lays a hidden-line drawing out on paper for PDF and SVG: the paper size
 //! and orientation, the scale (1:N; under 1 enlarges), the drawing centred

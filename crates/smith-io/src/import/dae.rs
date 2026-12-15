@@ -1,4 +1,4 @@
-//! SketchSmith — DAE (COLLADA) reading | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — DAE (COLLADA) reading | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Reads a COLLADA file's visual scene into groups, as SketchUp and other
 //! programs write it:
@@ -31,7 +31,10 @@ use std::path::Path;
 use glam::{DMat3, DMat4, DVec2, DVec3};
 use smith_model::{Material, Texture};
 
-use super::{ImportGroup, ImportOptions, Imported, Polygon, split, url_path};
+use super::{
+    ImportGroup, ImportOptions, Imported, MAX_COPIES, Polygon, Sidecar, sidecar_or_beside, split,
+    url_path,
+};
 use crate::error::IoError;
 use crate::xml::{self, Element};
 
@@ -61,6 +64,9 @@ pub(super) fn read_dae(path: &Path, options: &ImportOptions) -> Result<Imported,
             }
         })
         .collect();
+    if reader.visits > MAX_COPIES {
+        return Err(super::too_many_copies());
+    }
     Ok(Imported {
         name: stem,
         groups,
@@ -71,6 +77,8 @@ pub(super) fn read_dae(path: &Path, options: &ImportOptions) -> Result<Imported,
         missing: reader.missing,
         holes: reader.holes,
         skipped: reader.skipped,
+        outside: reader.outside,
+        too_deep: reader.too_deep,
         ..Imported::default()
     })
 }
@@ -86,6 +94,12 @@ struct Dae<'a> {
     /// Material index of each material id.
     material_index: HashMap<String, Option<usize>>,
     missing: Vec<String>,
+    /// Images named outside the file's folder, not read.
+    outside: usize,
+    /// Nodes deeper than the nesting limit, skipped.
+    too_deep: usize,
+    /// Nodes walked so far, against [`MAX_COPIES`].
+    visits: usize,
     components: Vec<ImportGroup>,
     /// Component index of each node id placed by `instance_node`.
     component_index: HashMap<String, Option<usize>>,
@@ -133,6 +147,9 @@ impl<'a> Dae<'a> {
             materials: Vec::new(),
             material_index: HashMap::new(),
             missing: Vec::new(),
+            outside: 0,
+            too_deep: 0,
+            visits: 0,
             components: Vec::new(),
             component_index: HashMap::new(),
             holes: 0,
@@ -190,6 +207,11 @@ impl<'a> Dae<'a> {
     /// `node` as a group, or `None` when it holds nothing.
     fn node(&mut self, node: &'a Element, depth: usize) -> Option<ImportGroup> {
         if depth > MAX_DEPTH {
+            self.too_deep += 1;
+            return None;
+        }
+        self.visits += 1;
+        if self.visits > MAX_COPIES {
             return None;
         }
         let mut g = ImportGroup {
@@ -399,12 +421,14 @@ impl<'a> Dae<'a> {
                     .to_owned()
             })?;
         let path = url_path(&file).replace('\\', "/");
-        let found = [
-            self.dir.join(&path),
-            self.dir.join(Path::new(&path).file_name()?),
-        ]
-        .into_iter()
-        .find_map(|p| crate::textures::load_image(&p).ok());
+        let found = match sidecar_or_beside(self.dir, &path) {
+            Sidecar::Found(p) => crate::textures::load_image(&p).ok(),
+            Sidecar::Outside => {
+                self.outside += 1;
+                return None;
+            }
+            Sidecar::Missing => None,
+        };
         if found.is_none() && !self.missing.contains(&path) {
             self.missing.push(path.clone());
         }

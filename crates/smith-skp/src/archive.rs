@@ -1,4 +1,4 @@
-//! SketchSmith — SKP object archive | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — SKP object archive | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A 2013–2020 `.skp` body is one MFC `CArchive` object stream with a single
 //! store map numbered from 1. Each object read is one of: a null; a new

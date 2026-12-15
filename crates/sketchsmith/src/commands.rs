@@ -1,4 +1,4 @@
-//! SketchSmith — commands and where they appear | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — commands and where they appear | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Each command that acts on the selection or the model is defined once
 //! here, as a [`Command`]. What it does, whether it applies to the current
@@ -43,12 +43,6 @@ pub enum Command {
     SelectConnectedFaces,
     /// Select everything.
     SelectAll,
-    /// Put the Pivot where the menu was opened.
-    SetPivotHere,
-    /// Put the Pivot at the drawing axes' origin.
-    PivotToOrigin,
-    /// Tie the Pivot to the selected item, so it follows it.
-    PivotToSelection,
     /// Give the selected points one shared red, green or blue value.
     AlignTo(u8),
     /// Flip the selection along red, green or blue.
@@ -81,6 +75,10 @@ pub enum Command {
     ResetScale,
     /// Move a group's or component's origin and axes to the drawing axes.
     ChangeAxes,
+    /// Set Origin: 0 Geometry to Origin, 1 Origin to
+    /// Geometry, 2 Origin to 3D Cursor, 3 Origin to Center of Mass
+    /// (Surface), 4 Origin to Center of Mass (Volume).
+    SetOrigin(u8),
 }
 
 /// One line of a menu or sidebar section.
@@ -115,15 +113,22 @@ pub const CONTEXT_MENU: &[Entry] = &[
     Entry::Sub(
         "Transform",
         &[
-            Command::SetPivotHere,
-            Command::PivotToOrigin,
-            Command::PivotToSelection,
             Command::AlignTo(0),
             Command::AlignTo(1),
             Command::AlignTo(2),
             Command::FlipAlong(0),
             Command::FlipAlong(1),
             Command::FlipAlong(2),
+        ],
+    ),
+    Entry::Sub(
+        "Set Origin",
+        &[
+            Command::SetOrigin(0),
+            Command::SetOrigin(1),
+            Command::SetOrigin(2),
+            Command::SetOrigin(3),
+            Command::SetOrigin(4),
         ],
     ),
     Entry::Separator,
@@ -142,9 +147,6 @@ pub const CONTEXT_MENU_EMPTY: &[Entry] = &[
     Entry::Separator,
     Entry::Item(Command::UnhideLast),
     Entry::Item(Command::UnhideAll),
-    Entry::Separator,
-    Entry::Item(Command::SetPivotHere),
-    Entry::Item(Command::PivotToOrigin),
     Entry::Separator,
     Entry::Item(Command::ZoomExtents),
 ];

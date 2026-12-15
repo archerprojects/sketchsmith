@@ -1,4 +1,4 @@
-//! SketchSmith — Circle tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Circle tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! **Centre mode** (default): click the centre, then a point on the circle. The
 //! circle lies on the face the centre snapped to, otherwise in the drawing

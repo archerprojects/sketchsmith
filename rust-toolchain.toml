@@ -1,0 +1,10 @@
+# SketchSmith — Rust toolchain
+# Version 1.1.0 — Tuesday 15 December 2026
+#
+# The toolchain every build and check uses, locally and in CI, so a commit
+# that passes once passes again. Raised by hand, with a build of its own.
+
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

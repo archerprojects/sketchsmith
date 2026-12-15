@@ -1,4 +1,4 @@
-//! SketchSmith — UI theme | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — UI theme | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The light theme: light panels with dark, high-contrast text.
 //! The app forces the light theme rather than following the desktop's

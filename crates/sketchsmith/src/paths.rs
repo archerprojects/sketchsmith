@@ -1,4 +1,4 @@
-//! SketchSmith — XDG directory resolution | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — XDG directory resolution | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Resolves and creates the per-user configuration, data and state directories.
 //! Inside the Flatpak sandbox the XDG variables point into

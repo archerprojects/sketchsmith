@@ -1,4 +1,4 @@
-//! SketchSmith — Fuse | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Fuse | v1.1.0 | Tuesday 15 December 2026
 //!
 //! [`fuse`] runs Fuse on a base and a target picked in one context: two
 //! closed groups ([`Document::fuse_groups`]) or two faces on one plane

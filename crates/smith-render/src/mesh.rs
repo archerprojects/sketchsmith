@@ -1,4 +1,4 @@
-//! SketchSmith — display meshes | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — display meshes | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Converts the model into GPU-ready vertex lists. Positions are stored
 //! relative to a *render origin* (the centre of the model's bounds) and only
@@ -24,6 +24,14 @@
 //! * [`SceneMesh::append`] — adds a group's or component's geometry, placed by
 //!   its instance transform: selected as a whole, faded (outside the context
 //!   being edited), or plain.
+//! * [`SceneMesh::append_copy`] — adds a copy of a group or component without
+//!   copying its geometry: each definition's faces and edges are built once,
+//!   in its own coordinates ([`SceneMesh::groups`]), and each copy is its
+//!   transform and how it is shown ([`SceneMesh::copies`]), drawn by the GPU.
+//!   A model of many copies costs no more than its distinct parts. Its
+//!   see-through faces and styled edges are the exception: those are laid
+//!   out per copy, see-through faces so they can be sorted back to front
+//!   across the whole model.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,8 +39,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use smith_geom::{DMat3, DMat4, DVec3};
 use smith_model::{
-    Entities, FaceId, LayerId, LineStyle, Material, MaterialId, Paint, Pickable, Selection, Side,
-    TextureImage,
+    DefinitionId, Entities, FaceId, LayerId, LineStyle, Material, MaterialId, Paint, Pickable,
+    Selection, Side, TextureImage,
 };
 
 /// Which sides a face vertex's triangle shows.
@@ -149,8 +157,9 @@ impl StyledSegment {
 
 /// Edge colour in Edit mode (near-black, linear).
 pub const EDGE_COLOR: [f32; 4] = [0.02, 0.02, 0.025, 1.0];
-/// Selected edge colour (linear blue), as in SketchUp.
-pub const SELECTED_EDGE_COLOR: [f32; 4] = [0.05, 0.25, 1.0, 1.0];
+/// Selected edge colour: Blender's edge orange, sRGB `#ffa000`, linear.
+/// Selected faces keep their blue tint.
+pub const SELECTED_EDGE_COLOR: [f32; 4] = [1.0, 0.352, 0.0, 1.0];
 /// Edge colour outside the context being edited (light grey, linear).
 pub const FADED_EDGE_COLOR: [f32; 4] = [0.55, 0.55, 0.57, 1.0];
 
@@ -208,6 +217,39 @@ pub struct SceneMesh {
     /// the caller for the groups it appends; empty when the mesh cannot be
     /// reselected in place.
     pub spans: Vec<Span>,
+    /// Each definition's geometry drawn by copies, in its own coordinates.
+    pub groups: Vec<GroupMesh>,
+    /// The copies of [`SceneMesh::groups`], in the order added.
+    pub copies: Vec<MeshCopy>,
+    /// The index in [`SceneMesh::groups`] of each definition already built.
+    pub group_index: HashMap<DefinitionId, usize>,
+}
+
+/// One definition's opaque faces and edges, built once for all its copies,
+/// in its own coordinates (not relative to the render origin).
+#[derive(Debug, Clone, Default)]
+pub struct GroupMesh {
+    /// Opaque triangles.
+    pub faces: Vec<FaceVertex>,
+    /// Edges.
+    pub edges: Vec<LineVertex>,
+    /// See-through triangles, laid out per copy into [`SceneMesh::faces`].
+    clear: Vec<FaceVertex>,
+    /// Styled edges, laid out per copy into [`SceneMesh::styled`].
+    styled: Vec<StyledSegment>,
+    /// Bounds of its vertices.
+    pub bounds: Option<(DVec3, DVec3)>,
+}
+
+/// One copy of a [`GroupMesh`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshCopy {
+    /// Index into [`SceneMesh::groups`].
+    pub group: usize,
+    /// The definition's coordinates to the world's.
+    pub transform: DMat4,
+    /// How it is shown.
+    pub shown: Shown,
 }
 
 /// Where one selectable item's vertices lie in a [`SceneMesh`].
@@ -219,6 +261,8 @@ pub struct Span {
     pub faces: std::ops::Range<usize>,
     /// Its edge vertices.
     pub edges: std::ops::Range<usize>,
+    /// Its copies (a group and the groups nested in it).
+    pub copies: std::ops::Range<usize>,
 }
 
 fn rel(p: DVec3, origin: DVec3) -> [f32; 3] {
@@ -262,6 +306,7 @@ impl SceneMesh {
                 item: Pickable::Face(f),
                 faces: start..faces.len(),
                 edges: 0..0,
+                copies: 0..0,
             });
         }
         let mut edges = Vec::with_capacity(entities.edge_count() * 2);
@@ -284,6 +329,7 @@ impl SceneMesh {
                 item: Pickable::Edge(e),
                 faces: 0..0,
                 edges: edges.len()..edges.len() + 2,
+                copies: 0..0,
             });
             edges.push(LineVertex {
                 position: rel(a, origin),
@@ -326,6 +372,138 @@ impl SceneMesh {
             for v in &mut self.edges[span.edges.clone()] {
                 v.color = color;
             }
+            let shown = if on { Shown::Selected } else { Shown::Plain };
+            for c in &mut self.copies[span.copies.clone()] {
+                c.shown = shown;
+            }
+        }
+    }
+
+    /// Bounds of everything drawn, in world coordinates: the mesh's own
+    /// vertices and each copy's box.
+    pub fn bounds(&self) -> Option<(DVec3, DVec3)> {
+        let to = |p: [f32; 3]| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+        let own = self
+            .faces
+            .iter()
+            .map(|v| to(v.position) + self.origin)
+            .chain(self.edges.iter().map(|v| to(v.position) + self.origin));
+        let copies = self.copies.iter().flat_map(|c| {
+            let corners: Vec<DVec3> = self
+                .groups
+                .get(c.group)
+                .and_then(|g| g.bounds)
+                .map(|(lo, hi)| {
+                    (0..8)
+                        .map(|k| {
+                            c.transform.transform_point3(DVec3::new(
+                                if k & 1 == 0 { lo.x } else { hi.x },
+                                if k & 2 == 0 { lo.y } else { hi.y },
+                                if k & 4 == 0 { lo.z } else { hi.z },
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            corners
+        });
+        let mut it = own.chain(copies);
+        let first = it.next()?;
+        Some(it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+    }
+
+    /// Adds a copy of definition `key`, whose geometry is `entities`, placed
+    /// by `transform` and shown as `shown`; the definition's geometry is built
+    /// the first time only (see the module documentation). Its index in
+    /// [`SceneMesh::copies`].
+    pub fn append_copy(
+        &mut self,
+        key: DefinitionId,
+        entities: &Entities,
+        transform: &DMat4,
+        shown: Shown,
+    ) -> usize {
+        let group = match self.group_index.get(&key) {
+            Some(g) => *g,
+            None => {
+                let g = self.build_group(entities);
+                self.groups.push(g);
+                let i = self.groups.len() - 1;
+                self.group_index.insert(key, i);
+                i
+            }
+        };
+        self.copies.push(MeshCopy {
+            group,
+            transform: *transform,
+            shown,
+        });
+        // See-through faces and styled edges, laid out for this copy.
+        let g = &self.groups[group];
+        if !g.clear.is_empty() || !g.styled.is_empty() {
+            let origin = self.origin;
+            let m3 = DMat3::from_mat4(*transform);
+            let normals = m3.inverse().transpose();
+            let mirrored = m3.determinant() < 0.0;
+            let at = |p: [f32; 3]| {
+                let q = DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+                rel(transform.transform_point3(q), origin)
+            };
+            let turn = |n: [f32; 3]| {
+                (normals * DVec3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2])))
+                    .normalize_or_zero()
+                    .as_vec3()
+                    .to_array()
+            };
+            let mut clear = Vec::with_capacity(g.clear.len());
+            for t in g.clear.as_chunks::<3>().0 {
+                let order = if mirrored { [0, 2, 1] } else { [0, 1, 2] };
+                for k in order {
+                    let mut v = t[k];
+                    v.position = at(v.position);
+                    v.normal = turn(v.normal);
+                    if shown == Shown::Selected && v.selected < 1.5 {
+                        v.selected = 1.0;
+                    }
+                    clear.push(v);
+                }
+            }
+            let styled: Vec<StyledSegment> = g
+                .styled
+                .iter()
+                .map(|s| StyledSegment {
+                    a: at(s.a),
+                    b: at(s.b),
+                    color: if shown == Shown::Selected {
+                        SELECTED_EDGE_COLOR
+                    } else {
+                        s.color
+                    },
+                    ..*s
+                })
+                .collect();
+            self.faces.extend(clear);
+            self.styled.extend(styled);
+        }
+        self.copies.len() - 1
+    }
+
+    /// `entities` built as a group drawn by copies: in its own coordinates,
+    /// plain, as this mesh draws (Edit or Present).
+    fn build_group(&mut self, entities: &Entities) -> GroupMesh {
+        let origin = std::mem::replace(&mut self.origin, DVec3::ZERO);
+        let start = (self.faces.len(), self.edges.len(), self.styled.len());
+        self.append(entities, &DMat4::IDENTITY, Shown::Plain);
+        self.origin = origin;
+        let all = self.faces.split_off(start.0);
+        let (clear, faces): (Vec<[FaceVertex; 3]>, Vec<[FaceVertex; 3]>) =
+            all.as_chunks::<3>().0.iter().partition(|t| t[0].is_clear());
+        GroupMesh {
+            faces: faces.into_iter().flatten().collect(),
+            clear: clear.into_iter().flatten().collect(),
+            edges: self.edges.split_off(start.1),
+            styled: self.styled.split_off(start.2),
+            bounds: entities.bounds(),
         }
     }
 }
@@ -751,6 +929,99 @@ mod tests {
                 assert!((c.abs() - 0.001).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn copies_share_one_group_mesh() {
+        let mut doc = smith_model::Document::new();
+        let def = doc.create_definition("Prism", smith_model::DefinitionKind::Group);
+        *doc.context_entities_mut(Some(def)).unwrap() = prism();
+        let inside = doc.context(Some(def)).unwrap();
+        let mut mesh = SceneMesh::default();
+        for i in 0..200 {
+            let t = DMat4::from_translation(DVec3::X * 20.0 * f64::from(i));
+            assert_eq!(mesh.append_copy(def, inside, &t, Shown::Plain), i as usize);
+        }
+        // One group's geometry, 200 copies, nothing laid out per copy.
+        assert_eq!(mesh.groups.len(), 1);
+        assert_eq!(mesh.copies.len(), 200);
+        assert!(mesh.faces.is_empty() && mesh.edges.is_empty());
+        let single = SceneMesh::build(&prism(), &Selection::new());
+        assert_eq!(mesh.groups[0].faces.len(), single.faces.len());
+        assert_eq!(mesh.groups[0].edges.len(), single.edges.len());
+        // Bounds cover every copy.
+        let (lo, hi) = mesh.bounds().unwrap();
+        assert!((lo.x + 5.0).abs() < 1e-9);
+        assert!((hi.x - (20.0 * 199.0 + 5.0)).abs() < 1e-9);
+        assert!((hi.z - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reselecting_a_group_retints_its_copies() {
+        let mut doc = smith_model::Document::new();
+        let def = doc.create_definition("Prism", smith_model::DefinitionKind::Group);
+        *doc.context_entities_mut(Some(def)).unwrap() = prism();
+        let id = doc.add_instance(None, def, DMat4::IDENTITY, "").unwrap();
+        let mut mesh = SceneMesh::default();
+        mesh.append_copy(
+            def,
+            doc.context(Some(def)).unwrap(),
+            &DMat4::IDENTITY,
+            Shown::Plain,
+        );
+        mesh.spans.push(Span {
+            item: Pickable::Instance(id),
+            faces: 0..0,
+            edges: 0..0,
+            copies: 0..1,
+        });
+        let mut sel = Selection::new();
+        sel.apply([Pickable::Instance(id)], smith_model::SelectMode::Replace);
+        mesh.reselect(&sel);
+        assert_eq!(mesh.copies[0].shown, Shown::Selected);
+        mesh.reselect(&Selection::new());
+        assert_eq!(mesh.copies[0].shown, Shown::Plain);
+    }
+
+    #[test]
+    fn see_through_faces_are_laid_out_per_copy() {
+        let mut doc = smith_model::Document::new();
+        let def = doc.create_definition("Pane", smith_model::DefinitionKind::Group);
+        let v = |x: f64, y: f64| DVec3::new(x, y, 0.0);
+        doc.context_entities_mut(Some(def))
+            .unwrap()
+            .add_polyline(&[v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)], true)
+            .unwrap();
+        let inside = doc.context(Some(def)).unwrap().clone();
+        let mut mesh = SceneMesh::default();
+        let opaque = mesh.build_group(&inside);
+        assert!(opaque.clear.is_empty() && !opaque.faces.is_empty());
+        // The same pane made see-through goes to the per-copy list.
+        let mut g = opaque.clone();
+        for f in &mut g.faces {
+            f.color = [0.5, 0.5, 0.5, 0.4];
+        }
+        g.clear = std::mem::take(&mut g.faces);
+        mesh.groups.push(g);
+        mesh.group_index.insert(def, 0);
+        let t = DMat4::from_translation(DVec3::Z * 5.0);
+        mesh.append_copy(def, &inside, &t, Shown::Selected);
+        mesh.append_copy(
+            def,
+            &inside,
+            &DMat4::from_scale(DVec3::new(-1.0, 1.0, 1.0)),
+            Shown::Plain,
+        );
+        assert_eq!(mesh.faces.len(), 2 * opaque.faces.len());
+        let n = opaque.faces.len();
+        assert!(
+            mesh.faces[..n]
+                .iter()
+                .all(|f| f.position[2] == 5.0 && f.selected == 1.0)
+        );
+        // Mirrored: winding reversed so the front stays the front.
+        assert_eq!(mesh.faces[n].position[0], -opaque.faces[0].position[0]);
+        assert_eq!(mesh.faces[n + 1].position[0], -opaque.faces[2].position[0]);
     }
 
     #[test]

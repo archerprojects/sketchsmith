@@ -1,16 +1,28 @@
-//! SketchSmith — 3D canvas | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — 3D canvas | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Hosts the document, camera, selection and renderer, and turns input into
 //! camera moves and selection:
 //!
-//! * middle drag orbits; Shift + middle drag pans (both presets);
+//! * middle drag orbits; Shift + middle drag pans, and so does a middle drag
+//!   with the right button pressed as well (middle held first; every
+//!   preset). The right button's release then opens no menu;
+//! * Shift + wheel (or a two-finger drag) orbits, Ctrl + wheel pans, a pinch
+//!   zooms; read from the raw wheel events, as egui would otherwise turn
+//!   them into sideways scrolling and its own zoom;
 //! * the wheel zooms toward the surface under the cursor; during a move with
 //!   proportional editing on, it sets the radius instead (wheel down larger),
 //!   as in Blender;
 //! * navigation tools (SketchUp `O` / `H` / `Z`) make left drag orbit, pan or zoom;
-//! * with no navigation tool, the left button selects, exactly as SketchUp:
-//!   click, double-click, triple-click, drag left→right (window) and
-//!   right→left (crossing), with Ctrl add / Shift toggle / Ctrl+Shift remove;
+//! * with no navigation tool, the left button selects (the Select tool's
+//!   shapes): Tweak clicks, double-clicks and triple-clicks,
+//!   and drags a box left→right (window) or right→left (crossing), as
+//!   SketchUp; Select Box boxes the same way; Select Lasso takes what lies
+//!   wholly inside when drawn counterclockwise, what it touches when drawn
+//!   clockwise; Select Circle takes what it touches as it is dragged. Ctrl
+//!   adds, Shift removes, Ctrl+Shift+click picks a path; the shape tools
+//!   otherwise join by their mode (Set, Extend, Subtract, Difference,
+//!   Intersect). In Shaded and Monochrome a drag takes only what is visible;
+//!   in X-Ray and Wireframe, front and back alike;
 //! * right-click opens the context menu for what is under the cursor.
 //!
 //! **Inference.** While a draw tool or the Axes tool is active,
@@ -124,11 +136,11 @@ use egui::{
 };
 use smith_geom::plane::Plane;
 use smith_geom::{DMat3, DMat4, DVec2, DVec3};
-use smith_infer::bvh::FaceBvh;
 use smith_infer::infer::{
     Axis, DrawingAxes, Inference, Kind, Lock, OnlyKind, Query, SnapFilter, axis_lock, infer,
     lock_for,
 };
+use smith_infer::scene::SceneIndex;
 use smith_infer::select::pick_rect;
 use smith_infer::units::{
     LengthUnit, TypedValue, UnitSettings, format_area, format_exact, format_length, parse_length,
@@ -138,7 +150,8 @@ use smith_io::{SavedAxes, SavedView};
 use smith_model::{
     Annotation, AnnotationId, DefinitionId, DefinitionKind, Document, Entities, FaceDisplay, Guide,
     Instance, InstanceId, LayerId, LeaderText, MaterialId, ModelError, Pickable, Scene, SceneId,
-    SceneStyle, SceneView, SectionId, SectionPlane, SelectKind, SelectMode, Selection, SnapView,
+    SceneStyle, SceneView, SectionId, SectionPlane, SelectKind, SelectMode, Selection,
+    VertexGroupId, VertexId,
 };
 use smith_ops::cleanup::ReportLine;
 use smith_ops::draw::{DrawOp, draw};
@@ -217,6 +230,135 @@ impl Default for Look {
     }
 }
 
+/// What a drag with the Select tool does: Tweak boxes by
+/// drag direction (and moves what is selected when the drag starts on it);
+/// Box, Lasso and Circle are the shape tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectShape {
+    /// Tweak: a click picks; a drag boxes, window or crossing by direction.
+    #[default]
+    Tweak,
+    /// Select Box: window left → right, crossing right → left.
+    Box,
+    /// Select Lasso: begun counterclockwise a window, clockwise a crossing.
+    Lasso,
+    /// Select Circle: takes what it touches, painted along the drag.
+    Circle,
+    /// Loop Select: a click on an edge takes its edge loop.
+    Loop,
+    /// Ring Select: a click on an edge takes its edge ring.
+    Ring,
+}
+
+impl SelectShape {
+    /// Its name on screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tweak => "Tweak",
+            Self::Box => "Select Box",
+            Self::Lasso => "Select Lasso",
+            Self::Circle => "Select Circle",
+            Self::Loop => "Loop Select",
+            Self::Ring => "Ring Select",
+        }
+    }
+}
+
+/// What Rotate, Scale, Mirror and Flip Along work about (Blender's Pivot
+/// Point; one setting for the app, saved with the
+/// settings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum PivotPoint {
+    /// Point Clicked: the centre is clicked, as SketchUp's (SketchSmith's
+    /// default).
+    #[default]
+    PointClicked,
+    /// The centre of the selection's bounding box (was Around Centre).
+    BoundingBox,
+    /// The 3D cursor (the Pivot, until the 3D cursor comes).
+    Cursor3D,
+    /// Each piece about its own centre: a group about its origin, a piece
+    /// of loose geometry about the average of its points.
+    IndividualOrigins,
+    /// The average of the selected points.
+    MedianPoint,
+    /// The active element's centre (else the median point).
+    ActiveElement,
+}
+
+impl PivotPoint {
+    /// Every choice, Point Clicked first, then Blender's order.
+    pub const ALL: [PivotPoint; 6] = [
+        PivotPoint::PointClicked,
+        PivotPoint::BoundingBox,
+        PivotPoint::Cursor3D,
+        PivotPoint::IndividualOrigins,
+        PivotPoint::MedianPoint,
+        PivotPoint::ActiveElement,
+    ];
+
+    /// Its name on screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PointClicked => "Point Clicked",
+            Self::BoundingBox => "Bounding Box Center",
+            Self::Cursor3D => "3D Cursor",
+            Self::IndividualOrigins => "Individual Origins",
+            Self::MedianPoint => "Median Point",
+            Self::ActiveElement => "Active Element",
+        }
+    }
+}
+
+/// How a shape tool's pick joins the selection (Blender's mode icons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShapeMode {
+    /// Set: the pick replaces the selection.
+    #[default]
+    Set,
+    /// Extend: the pick is added.
+    Extend,
+    /// Subtract: the pick is taken away.
+    Subtract,
+    /// Difference: each picked item turns over (Box and Lasso).
+    Difference,
+    /// Intersect: only what is both selected and picked stays (Box and Lasso).
+    Intersect,
+}
+
+impl ShapeMode {
+    /// Every mode, in Blender's order.
+    pub const ALL: [ShapeMode; 5] = [
+        ShapeMode::Set,
+        ShapeMode::Extend,
+        ShapeMode::Subtract,
+        ShapeMode::Difference,
+        ShapeMode::Intersect,
+    ];
+
+    /// Its name (the icon's hover text).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Set => "Set: a New Selection",
+            Self::Extend => "Extend: Add to the Selection",
+            Self::Subtract => "Subtract: Take From the Selection",
+            Self::Difference => "Difference: Turn Each Over",
+            Self::Intersect => "Intersect: Keep What Both Hold",
+        }
+    }
+
+    /// The selection rule it applies.
+    fn select_mode(self) -> SelectMode {
+        match self {
+            Self::Set => SelectMode::Replace,
+            Self::Extend => SelectMode::Add,
+            Self::Subtract => SelectMode::Remove,
+            Self::Difference => SelectMode::Toggle,
+            Self::Intersect => SelectMode::Intersect,
+        }
+    }
+}
+
 /// The working tool driven by the left button when no navigation tool is active.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum WorkTool {
@@ -272,8 +414,73 @@ const PIE: [(&str, f32, Action); 8] = [
     ("Bottom", 270.0, Action::ViewBottom),
     ("Zoom Extents", 315.0, Action::ZoomExtents),
 ];
+/// The Pivot Point pie (`.`), Blender's `VIEW3D_MT_pivot_pie` layout:
+/// W Bounding Box Center, E 3D Cursor, S Individual Origins, N Median
+/// Point, NW Active Element; Point Clicked, SketchSmith's, NE.
+const PIVOT_PIE: [(&str, f32, PivotPoint); 6] = [
+    ("3D Cursor", 0.0, PivotPoint::Cursor3D),
+    ("Point Clicked", 45.0, PivotPoint::PointClicked),
+    ("Median Point", 90.0, PivotPoint::MedianPoint),
+    ("Active Element", 135.0, PivotPoint::ActiveElement),
+    ("Bounding Box Center", 180.0, PivotPoint::BoundingBox),
+    ("Individual Origins", 270.0, PivotPoint::IndividualOrigins),
+];
+/// The 3D cursor's snap pie (Tab+U; Shift+S in the Blender preset),
+/// Blender's `VIEW3D_MT_snap_pie` less its grid items (W and E stay
+/// empty): N Selection to Cursor, NW Selection to Cursor (Keep Offset), NE
+/// Selection to Active, S Cursor to Selected, SW Cursor to World Origin, SE
+/// Cursor to Active.
+const SNAP_PIE: [(&str, f32, Snap); 6] = [
+    ("Selection to Active", 45.0, Snap::SelectionToActive),
+    ("Selection to Cursor", 90.0, Snap::SelectionToCursor),
+    (
+        "Selection to Cursor (Keep Offset)",
+        135.0,
+        Snap::SelectionToCursorKeep,
+    ),
+    ("Cursor to World Origin", 225.0, Snap::CursorToOrigin),
+    ("Cursor to Selected", 270.0, Snap::CursorToSelected),
+    ("Cursor to Active", 315.0, Snap::CursorToActive),
+];
+
+/// The pies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PieKind {
+    /// The view pie (`` ` ``).
+    View,
+    /// The Pivot Point pie (`.`).
+    Pivot,
+    /// The 3D cursor's snap pie (Tab+U, Shift+S).
+    Snap,
+}
+
+/// The snap pie's items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Snap {
+    /// The cursor to the selection's median point (its box centre with
+    /// Bounding Box Center).
+    CursorToSelected,
+    /// The cursor to the active element's centre.
+    CursorToActive,
+    /// The cursor to (0, 0, 0).
+    CursorToOrigin,
+    /// Each selected group or component's origin to the cursor; loose
+    /// geometry moved whole, its median point to the cursor.
+    SelectionToCursor,
+    /// The selection moved whole, its median point to the cursor.
+    SelectionToCursorKeep,
+    /// Each other selected group or component's origin to the active
+    /// element's centre.
+    SelectionToActive,
+}
+
 /// Pie radius in points.
 const PIE_RADIUS: f32 = 95.0;
+/// Selected vertices: Blender's vertex orange, sRGB `#ff7a00`.
+const SELECTED_VERTEX_COLOR: Color32 = Color32::from_rgb(0xff, 0x7a, 0x00);
+/// The active element: a faint yellow, paler than the golden backs of
+/// reversed faces.
+const ACTIVE_COLOR: Color32 = Color32::from_rgb(0xff, 0xf2, 0xa0);
 /// Inner dead zone: the cursor must leave this circle to highlight a choice.
 const PIE_DEAD: f32 = 22.0;
 
@@ -284,6 +491,58 @@ const MAX_TRACKED: usize = 2;
 
 /// Wheel zoom sensitivity: factor = exp(−scroll_points × this).
 const WHEEL_ZOOM: f64 = 0.0015;
+
+/// Points per wheel line, as egui counts them.
+const LINE_POINTS: f32 = 40.0;
+
+/// One frame's wheel and touchpad input, from the raw events so the
+/// modifiers are those held (egui's own Shift and Ctrl conversions are left
+/// as they are for the panels).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Wheel {
+    /// Scrolling with Shift held, in points (content direction).
+    shift: Vec2,
+    /// Scrolling with Ctrl (or Cmd) held, in points.
+    ctrl: Vec2,
+    /// Pinch zoom factor (above 1 zooms in).
+    pinch: f32,
+}
+
+/// Reads this frame's [`Wheel`]; a page counts as the canvas height.
+fn wheel_input(ui: &Ui, page: f32) -> Wheel {
+    let mut w = Wheel {
+        shift: Vec2::ZERO,
+        ctrl: Vec2::ZERO,
+        pinch: 1.0,
+    };
+    ui.input(|i| {
+        for e in &i.events {
+            match e {
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } => {
+                    let d = *delta
+                        * match unit {
+                            egui::MouseWheelUnit::Point => 1.0,
+                            egui::MouseWheelUnit::Line => LINE_POINTS,
+                            egui::MouseWheelUnit::Page => page,
+                        };
+                    if modifiers.command || modifiers.ctrl {
+                        w.ctrl += d;
+                    } else if modifiers.shift {
+                        w.shift += d;
+                    }
+                }
+                egui::Event::Zoom(f) => w.pinch *= *f,
+                _ => {}
+            }
+        }
+    });
+    w
+}
 /// Zoom-tool drag sensitivity, per point of vertical drag.
 const DRAG_ZOOM: f64 = 0.01;
 /// Selection rectangle colour (SketchUp blue).
@@ -347,13 +606,9 @@ pub struct Canvas {
     /// The active section plane cuts the view (View → Section Cuts).
     section_cuts: bool,
     selection: Selection,
-    bvh: FaceBvh,
-    /// What picking looks through besides `bvh`: the edges `bvh` indexes
-    /// the faces of, and the open context's vertices (Vertices mode).
-    pick_index: smith_infer::select::PickIndex,
-    /// The active context with its groups' geometry laid in, for picking and
-    /// inference; `None` when it has no groups.
-    snap: Option<SnapView>,
+    /// What picking and inference search: the active context and its
+    /// groups, each group's geometry indexed once however many copies.
+    scene: SceneIndex,
     /// The connected pieces of loose geometry in the active context, for
     /// the Items panel; rebuilt after each change.
     pieces: Vec<Piece>,
@@ -364,8 +619,6 @@ pub struct Canvas {
     sidebar_toggle: bool,
     /// Box corners of each group and component in the active context.
     instance_boxes: smith_ops::modify::InstanceBoxes,
-    /// Edges of each group and component in the active context, for previews.
-    instance_lines: smith_ops::modify::InstanceLines,
     /// The groups and components opened for editing, outermost first.
     editing: Vec<InstanceId>,
     /// The definition being edited (`None`: the model root).
@@ -418,14 +671,32 @@ pub struct Canvas {
     arrow_lock: Option<Option<Axis>>,
     /// The plane an arrow key chose for a tool that takes one (Rotate).
     tool_axis: Option<Axis>,
-    /// The Pivot (Rotate, Scale, Mirror and Flip Along work around it while
-    /// Pivot Active is on).
+    /// The 3D cursor's location (world, mm).
     pivot: DVec3,
-    /// The item the Pivot is tied to (Set Active Selection), in the context
-    /// that was open then; it follows the item until the item is erased.
-    pivot_tie: Option<(Option<DefinitionId>, Pickable)>,
-    /// Pivot Active.
-    pivot_active: bool,
+    /// The 3D cursor's rotation, X, Y, Z in degrees.
+    cursor_rotation: DVec3,
+    /// View → 3D Cursor: its fields in Operation Inputs.
+    cursor_panel: bool,
+    /// This frame's right-click placed the 3D cursor (no menu opens).
+    cursor_click: bool,
+    /// The right button went down while the middle was held: the drag pans,
+    /// and the right button's release is no click. Cleared the frame after
+    /// the release.
+    pan_chord: bool,
+    /// The Pivot Point setting (the shell keeps it in the settings).
+    pivot_point: PivotPoint,
+    /// The Vertex Groups tab's state: picks, Weight, Show Weights.
+    vg: VertexGroupState,
+    /// What a drag with the Select tool does.
+    shape: SelectShape,
+    /// Each shape tool's mode: Box, Lasso, Circle.
+    shape_modes: [ShapeMode; 3],
+    /// Select Circle's radius, in screen px.
+    circle_radius: f32,
+    /// The lasso drawn so far (screen px).
+    lasso: Vec<Pos2>,
+    /// A Select Circle drag is painting.
+    circle_painting: bool,
     /// Faces the last refused change would have bent, drawn in red until the
     /// next change or tool.
     bent: Vec<smith_model::FaceId>,
@@ -456,6 +727,8 @@ pub struct Canvas {
     pie: Option<Pos2>,
     /// Set by the view-pie action; the pie opens at the cursor next frame.
     pie_requested: bool,
+    /// Which pie is open (or asked for).
+    pie_kind: PieKind,
     /// The active draw tool's state, when the work tool is `Draw`.
     draw_tool: Option<Box<dyn Tool>>,
     /// The newest undo step is the draw tool's last shape, so a typed value may
@@ -504,14 +777,11 @@ impl Canvas {
             by_type: None,
             section_cuts: true,
             selection: Selection::new(),
-            bvh: FaceBvh::default(),
-            pick_index: Default::default(),
-            snap: None,
+            scene: SceneIndex::default(),
             pieces: Vec::new(),
             clipboard: None,
             sidebar_toggle: false,
             instance_boxes: Default::default(),
-            instance_lines: Default::default(),
             editing: Vec::new(),
             ctx: None,
             local: DMat4::IDENTITY,
@@ -542,8 +812,16 @@ impl Canvas {
             arrow_lock: None,
             tool_axis: None,
             pivot: DVec3::ZERO,
-            pivot_tie: None,
-            pivot_active: false,
+            cursor_rotation: DVec3::ZERO,
+            cursor_panel: false,
+            cursor_click: false,
+            pivot_point: PivotPoint::PointClicked,
+            vg: VertexGroupState::default(),
+            shape: SelectShape::Tweak,
+            shape_modes: [ShapeMode::Set; 3],
+            circle_radius: 25.0,
+            lasso: Vec::new(),
+            circle_painting: false,
             bent: Vec::new(),
             proportional_on: false,
             proportional: smith_ops::modify::Proportional {
@@ -551,6 +829,7 @@ impl Canvas {
                 falloff: smith_ops::modify::Falloff::Smooth,
             },
             menu_point: None,
+            pan_chord: false,
             chain: None,
             chain_before: None,
             drag_move: false,
@@ -562,6 +841,7 @@ impl Canvas {
             message: None,
             pie: None,
             pie_requested: false,
+            pie_kind: PieKind::View,
             draw_tool: None,
             redefinable: false,
             ctrl_held: false,
@@ -663,6 +943,17 @@ impl Canvas {
                 WorkTool::LineStyle => self.line_inputs(ui),
                 _ => {}
             }
+            return;
+        }
+        if self.draw_tool.is_none()
+            && self.tool == WorkTool::Select
+            && self.shape != SelectShape::Tweak
+        {
+            self.shape_inputs(ui);
+            return;
+        }
+        if self.draw_tool.is_none() && self.cursor_panel && self.mode == Mode::Edit {
+            self.cursor_inputs(ui);
             return;
         }
         let Some(t) = self.draw_tool.as_ref() else {
@@ -945,7 +1236,7 @@ impl Canvas {
             entities: ctx_of(&self.document, self.ctx),
             axes: &self.axes_ctx,
             instances: &self.instance_boxes,
-            instance_lines: &self.instance_lines,
+            instance_lines: &self.scene,
             pixel,
             cursor: self.cursor,
         };
@@ -983,7 +1274,7 @@ impl Canvas {
             entities: ctx_of(&self.document, self.ctx),
             axes: &self.axes_ctx,
             instances: &self.instance_boxes,
-            instance_lines: &self.instance_lines,
+            instance_lines: &self.scene,
             pixel,
             cursor: self.cursor,
         };
@@ -1045,14 +1336,15 @@ impl Canvas {
                     .into(),
             );
         }
-        let around = self.pivot_active
+        let around = self.pivot_point != PivotPoint::PointClicked
             && matches!(
                 self.tool,
                 WorkTool::Draw(DrawKind::Rotate | DrawKind::Scale | DrawKind::Mirror)
             );
+        let about = self.pivot_point.name();
         self.draw_tool.as_ref().map(|t| {
             if around {
-                format!("{} · Around Pivot", t.status())
+                format!("{} · About {about}", t.status())
             } else {
                 t.status()
             }
@@ -1091,12 +1383,9 @@ impl Canvas {
         if let Some(t) = self.draw_tool.as_mut() {
             let items: Vec<Pickable> = self.selection.ordered();
             t.use_selection(&items);
-            t.use_pivot(
-                self.pivot_active
-                    .then_some(self.local.inverse().transform_point3(self.pivot)),
-            );
             t.use_proportional(self.proportional_on.then_some(self.proportional));
         }
+        self.feed_pivot();
         self.redefinable = false;
         self.message = None;
         self.bent.clear();
@@ -1118,7 +1407,7 @@ impl Canvas {
                 entities: ctx_of(&self.document, self.ctx),
                 axes: &self.axes_ctx,
                 instances: &self.instance_boxes,
-                instance_lines: &self.instance_lines,
+                instance_lines: &self.scene,
                 pixel: 0.0,
                 cursor: self.cursor,
             };
@@ -1445,6 +1734,18 @@ impl Canvas {
         self.axes_serial
     }
 
+    /// The camera's target (tests).
+    #[cfg(test)]
+    pub(crate) fn camera_target(&self) -> DVec3 {
+        self.camera.target
+    }
+
+    /// The camera's eye (tests).
+    #[cfg(test)]
+    pub(crate) fn camera_eye(&self) -> DVec3 {
+        self.camera.eye()
+    }
+
     /// The document's revision (see `Document::revision`).
     pub fn revision(&self) -> u64 {
         self.document.revision()
@@ -1470,9 +1771,7 @@ impl Canvas {
         self.selection.clear();
         self.editing.clear();
         self.resolve_context();
-        self.snap = None;
-        self.bvh = FaceBvh::default();
-        self.pick_index = Default::default();
+        self.scene = SceneIndex::default();
         self.shown_bounds = mesh_bounds(&mesh);
         self.pending_mesh = Some(mesh);
         self.apply(Action::ZoomExtents);
@@ -1669,6 +1968,7 @@ impl Canvas {
                 &DMat4::IDENTITY,
                 selection,
                 self.section_cuts,
+                false,
             );
             m
         } else {
@@ -1711,7 +2011,7 @@ impl Canvas {
                     Shown::Plain
                 };
                 if let Some(inst) = root.instance(id) {
-                    let start = (mesh.faces.len(), mesh.edges.len());
+                    let start = (mesh.faces.len(), mesh.edges.len(), mesh.copies.len());
                     append_instance(&mut mesh, doc, inst, &DMat4::IDENTITY, shown, cuts, 0);
                     // Present mode has no spans: it is rebuilt to reselect.
                     if self.mode == Mode::Edit {
@@ -1719,6 +2019,7 @@ impl Canvas {
                             item: Pickable::Instance(id),
                             faces: start.0..mesh.faces.len(),
                             edges: start.1..mesh.edges.len(),
+                            copies: start.2..mesh.copies.len(),
                         });
                     }
                 }
@@ -1949,6 +2250,17 @@ impl Canvas {
         )
     }
 
+    /// Makes `item` the active element; a transform tool waiting takes
+    /// the new centre.
+    fn make_active(&mut self, item: Pickable) {
+        let before = self.selection.active();
+        self.selection.make_active(item);
+        if self.selection.active() != before {
+            self.reselect_mesh();
+            self.feed_pivot();
+        }
+    }
+
     fn select(&mut self, picked: Vec<Pickable>, mode: SelectMode) {
         let before = self.selection.clone();
         let picked = self.unlocked(picked);
@@ -2009,7 +2321,17 @@ impl Canvas {
             Action::OrbitTool => self.nav = NavTool::Orbit,
             Action::PanTool => self.nav = NavTool::Pan,
             Action::ZoomTool => self.nav = NavTool::Zoom,
-            Action::SelectTool => self.set_tool(WorkTool::Select),
+            Action::SelectTool => self.set_select_shape(SelectShape::Tweak),
+            Action::SelectBox => self.set_select_shape(SelectShape::Box),
+            Action::SelectLasso => self.set_select_shape(SelectShape::Lasso),
+            Action::SelectCircle => self.set_select_shape(SelectShape::Circle),
+            Action::LoopSelect => self.set_select_shape(SelectShape::Loop),
+            Action::RingSelect => self.set_select_shape(SelectShape::Ring),
+            Action::InvertSelection => self.invert_selection(),
+            Action::GrowSelection => self.grow_selection(true),
+            Action::ShrinkSelection => self.grow_selection(false),
+            // The shell opens the tab.
+            Action::VertexGroupsTab => {}
             Action::PaintTool => self.set_tool(WorkTool::Paint),
             Action::MarkEdgesTool => self.set_tool(WorkTool::MarkEdges),
             Action::LineStyleTool => self.set_tool(WorkTool::LineStyle),
@@ -2104,6 +2426,7 @@ impl Canvas {
             Action::BisectorTool => self.set_tool(WorkTool::Draw(DrawKind::Bisector)),
             Action::ExtendFaceTool => self.set_tool(WorkTool::Draw(DrawKind::ExtendToFace)),
             Action::BridgeTool => self.set_tool(WorkTool::Draw(DrawKind::Bridge)),
+            Action::DrainHoleTool => self.set_tool(WorkTool::Draw(DrawKind::DrainHole)),
             Action::LoftTool => self.set_tool(WorkTool::Draw(DrawKind::Loft)),
             Action::SkinTool => self.set_tool(WorkTool::Draw(DrawKind::Skin)),
             Action::LoftSplineTool => self.set_tool(WorkTool::Draw(DrawKind::LoftSpline)),
@@ -2241,7 +2564,8 @@ impl Canvas {
             | Action::SaveFile
             | Action::SaveFileAs
             | Action::SaveVersion
-            | Action::Quit => self.file_actions.push(action),
+            | Action::Quit
+            | Action::CommandSearch => self.file_actions.push(action),
             Action::ResetAxes => {
                 self.set_axes(DrawingAxes::default());
                 self.message = Some("Drawing axes reset to the world axes.".into());
@@ -2271,7 +2595,23 @@ impl Canvas {
             Action::Parallel => {
                 self.camera.projection = Projection::Parallel;
             }
-            Action::ViewPie => self.pie_requested = true,
+            Action::ViewPie => {
+                self.pie_requested = true;
+                self.pie_kind = PieKind::View;
+            }
+            Action::PivotPie => {
+                self.pie_requested = true;
+                self.pie_kind = PieKind::Pivot;
+            }
+            Action::SnapPie if self.mode == Mode::Edit => {
+                self.pie_requested = true;
+                self.pie_kind = PieKind::Snap;
+            }
+            Action::SnapPie => {}
+            Action::CursorToOrigin => {
+                self.snap(Snap::CursorToOrigin);
+                self.apply(Action::ZoomExtents);
+            }
             Action::ToggleMode => self.set_mode(match self.mode {
                 Mode::Edit => Mode::Present,
                 Mode::Present => Mode::Edit,
@@ -2371,7 +2711,7 @@ impl Canvas {
         let Some(mut choice) = self.by_type.clone() else {
             return;
         };
-        ui.label("Select by Type");
+        ui.label("Select by Condition");
         let layers: Vec<(Option<LayerId>, String)> = self
             .document
             .layer_ids()
@@ -2451,6 +2791,56 @@ impl Canvas {
                         });
                 });
                 ui.end_row();
+                // Conditions pick edges (1.4.0).
+                ui.label("Condition");
+                egui::ComboBox::from_id_salt("by_type_condition")
+                    .selected_text(choice.condition.name())
+                    .show_ui(ui, |ui| {
+                        for c in [
+                            Condition::Any,
+                            Condition::Sharp { degrees: 30.0 },
+                            Condition::Length {
+                                longer: false,
+                                mm: 1.0,
+                            },
+                            Condition::Borders,
+                        ] {
+                            let on = choice.condition.name() == c.name();
+                            if ui.selectable_label(on, c.name()).clicked() && !on {
+                                choice.condition = c;
+                            }
+                        }
+                    });
+                ui.end_row();
+                match &mut choice.condition {
+                    Condition::Sharp { degrees } => {
+                        ui.label("Angle");
+                        ui.add(
+                            egui::DragValue::new(degrees)
+                                .range(0.0..=180.0)
+                                .speed(1.0)
+                                .suffix("°"),
+                        );
+                        ui.end_row();
+                    }
+                    Condition::Length { longer, mm } => {
+                        ui.label("Than");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(longer, false, "Shorter");
+                            ui.selectable_value(longer, true, "Longer");
+                        });
+                        ui.end_row();
+                        ui.label("Length");
+                        ui.add(
+                            egui::DragValue::new(mm)
+                                .range(0.0..=f64::MAX)
+                                .speed(0.1)
+                                .suffix(" mm"),
+                        );
+                        ui.end_row();
+                    }
+                    Condition::Any | Condition::Borders => {}
+                }
             });
         if Some(&choice) != self.by_type.as_ref() {
             let found = self.matching(&choice);
@@ -2505,6 +2895,15 @@ impl Canvas {
                 };
                 if c.kind != 0 && c.kind != kind {
                     return false;
+                }
+                // A condition takes edges that meet it.
+                if c.condition != Condition::Any {
+                    let Pickable::Edge(x) = p else {
+                        return false;
+                    };
+                    if !c.condition.holds(e, *x) {
+                        return false;
+                    }
                 }
                 let layer = match p {
                     Pickable::Edge(x) => e.edge(*x).map(|x| x.flags.layer),
@@ -3065,6 +3464,7 @@ impl Canvas {
             copy: true,
             copies: 1,
             divide: false,
+            each: false,
         };
         match self
             .document
@@ -3810,17 +4210,16 @@ impl Canvas {
             return;
         };
         let normal = [self.axes.x, self.axes.y, self.axes.z][axis.min(2)];
-        let point = if self.pivot_active {
-            self.pivot
-        } else {
-            (lo + hi) * 0.5
-        };
+        // The Pivot Point setting; with Point Clicked (nothing is clicked
+        // here) the box's centre, as before.
+        let point = self.pivot_centre(&items).unwrap_or((lo + hi) * 0.5);
         let op = DrawOp::Transform {
             items,
             transform: smith_ops::modify::Transform::Mirror { point, normal },
             copy: false,
             copies: 1,
             divide: false,
+            each: self.pivot_point == PivotPoint::IndividualOrigins,
         };
         let before = self.active().clone();
         let result = self
@@ -3888,53 +4287,36 @@ impl Canvas {
     fn after_change(&mut self) {
         self.selection.clear();
         self.resolve_context();
-        self.follow_pivot();
         self.rebuild_snap();
         self.shown_bounds = self.document.model_bounds();
         self.refresh_mesh();
         self.count_reversed();
     }
 
-    /// Rebuilds what picking and inference look at: the active context, with
-    /// its groups' geometry laid in and what cannot be seen left out, when
-    /// either applies (see `SnapView`).
+    /// Rebuilds what picking and inference look at: the active context and
+    /// the groups shown in it (inside an open group, the rest of the model
+    /// too, to snap to), each group's geometry indexed once.
     fn rebuild_snap(&mut self) {
         self.pieces = loose_pieces(self.active());
-        self.snap = if !self.editing.is_empty() {
-            // Inside a group: the rest of the model is there to snap to.
-            self.document.snap_view_in(&self.editing)
-        } else if self.document.needs_snap_view(self.ctx) {
-            self.document.snap_view(self.ctx)
+        let plan = if self.editing.is_empty() {
+            self.document.scene_plan(self.ctx)
         } else {
-            None
+            // Inside a group: the rest of the model is there to snap to.
+            self.document.scene_plan_in(&self.editing)
         };
-        let seen = ctx_snap(&self.document, self.ctx, self.snap.as_ref());
-        self.bvh = FaceBvh::build(seen);
-        self.pick_index = smith_infer::select::PickIndex {
-            edges: smith_infer::bvh::SegmentBvh::edges(seen),
-            vertices: smith_infer::bvh::SegmentBvh::vertices(self.active()),
+        let was_incomplete = self.scene.incomplete();
+        self.scene = match plan {
+            Some(plan) => SceneIndex::build(plan, self.active()),
+            None => SceneIndex::plain(self.active()),
         };
-        self.instance_boxes = self.document.instance_boxes(self.ctx);
-        self.instance_lines = match self.snap.as_ref() {
-            Some(s) => self
-                .active()
-                .instance_ids()
-                .map(|i| (i, s.owned_lines(i)))
-                .collect(),
-            None => Default::default(),
-        };
-    }
-
-    /// What the cursor sees for `p` from the snapping view: the group it
-    /// belongs to, or `p` itself.
-    /// `None` for geometry outside the group being edited, which can be
-    /// snapped to but not picked.
-    fn owner_of(&self, p: Pickable) -> Option<Pickable> {
-        match self.snap.as_ref() {
-            Some(s) if s.is_outside(p) => None,
-            Some(s) => Some(s.owner(p).map_or(p, Pickable::Instance)),
-            None => Some(p),
+        if self.scene.incomplete() && !was_incomplete {
+            self.message = Some(format!(
+                "This model places more than {} copies of groups, or nests them deeper than 64 \
+                 levels: the rest can be seen but not picked or snapped to.",
+                smith_model::MAX_PLACEMENTS
+            ));
         }
+        self.instance_boxes = self.document.instance_boxes(self.ctx);
     }
 
     /// `op`, with Intersect Faces told which groups are open.
@@ -4090,7 +4472,7 @@ impl Canvas {
                 entities: ctx_of(&self.document, self.ctx),
                 axes: &self.axes_ctx,
                 instances: &self.instance_boxes,
-                instance_lines: &self.instance_lines,
+                instance_lines: &self.scene,
                 pixel: 0.0,
                 cursor: self.cursor,
             };
@@ -4135,11 +4517,15 @@ impl Canvas {
                 self.draw_guides(ui);
             }
             self.draw_selection_rect(ui);
+            self.draw_weights(ui);
             self.draw_vertices(ui);
+            self.draw_active(ui);
+            self.draw_origins(ui);
             self.draw_inference(ui);
             self.draw_pivot(ui);
             self.draw_bent(ui);
-            if !pie_open {
+            // Shift+right-click placed the 3D cursor: no menu for it.
+            if !pie_open && !std::mem::take(&mut self.cursor_click) {
                 response.context_menu(|ui| self.context_menu(ui));
             }
         }
@@ -4160,9 +4546,31 @@ impl Canvas {
         let (dx, dy) = (f64::from(delta.x), f64::from(delta.y));
         let height = f64::from(self.rect.height());
 
+        // Middle + right: the right button pressed while the middle is held
+        // pans. Its release frame still counts, so it makes no click.
+        let (middle, right, right_pressed, right_released) = ui.input(|i| {
+            (
+                i.pointer.button_down(PointerButton::Middle),
+                i.pointer.button_down(PointerButton::Secondary),
+                i.pointer.button_pressed(PointerButton::Secondary),
+                i.pointer.button_released(PointerButton::Secondary),
+            )
+        });
+        if right_pressed && middle {
+            self.pan_chord = true;
+        } else if !right && !right_released {
+            self.pan_chord = false;
+        }
+        let chord = self.pan_chord;
+        let right_click = response.secondary_clicked() && !chord;
+        if chord && response.secondary_clicked() {
+            // No context menu for the chord's release.
+            self.cursor_click = true;
+        }
+
         // Camera navigation.
         if response.dragged_by(PointerButton::Middle) {
-            if shift {
+            if shift || (chord && right) {
                 self.camera.pan(dx, dy, height);
             } else {
                 self.camera.orbit(dx, dy);
@@ -4202,7 +4610,19 @@ impl Canvas {
         // Selection with the left button, Select tool, in either mode.
         if self.nav == NavTool::None && self.tool == WorkTool::Select {
             let mode = SelectMode::from_modifiers(alt, ctrl, shift);
-            if response.drag_started_by(PointerButton::Primary) {
+            // A shape tool's drag joins the selection by its mode icon;
+            // Ctrl and Shift still decide for that drag.
+            let shape_mode = if ctrl || shift {
+                mode
+            } else {
+                self.shape_mode(self.shape).select_mode()
+            };
+            if self.shape == SelectShape::Lasso || self.shape == SelectShape::Circle {
+                self.shape_drag(response, shape_mode);
+            }
+            if self.shape == SelectShape::Lasso || self.shape == SelectShape::Circle {
+                // Clicks below pick as Tweak's do.
+            } else if response.drag_started_by(PointerButton::Primary) {
                 let start = response.interact_pointer_pos();
                 let on_selected = start.is_some_and(|p| {
                     self.pick_select(p)
@@ -4210,8 +4630,9 @@ impl Canvas {
                         .chain(self.pick_at(p))
                         .any(|x| self.selection.contains(x))
                 });
-                // In Present mode geometry cannot change: no move.
-                if on_selected && self.mode == Mode::Edit {
+                // In Present mode geometry cannot change: no move. Only
+                // Tweak moves; Select Box always boxes.
+                if on_selected && self.mode == Mode::Edit && self.shape == SelectShape::Tweak {
                     // A drag that starts on selected geometry moves it: the
                     // Move tool takes over for this drag (its start point is
                     // placed below, this frame) and hands back to Select.
@@ -4228,7 +4649,15 @@ impl Canvas {
                 // Left → right: window. Right → left: crossing.
                 let crossing = end.x < start.x;
                 let picked = self.rect_select(start, end, crossing);
-                self.select(picked, mode);
+                let how = if self.shape == SelectShape::Box {
+                    shape_mode
+                } else {
+                    mode
+                };
+                self.select(picked, how);
+            }
+            if response.drag_stopped_by(PointerButton::Primary) || response.dragged() {
+                // A drag is not a click.
             } else if let Some(pos) = response.interact_pointer_pos() {
                 if response.triple_clicked() {
                     if let Some(p) = self.pick_at(pos) {
@@ -4244,6 +4673,11 @@ impl Canvas {
                         let set = self.in_kind(set);
                         self.select(set, mode);
                     }
+                } else if response.clicked_by(PointerButton::Primary)
+                    && matches!(self.shape, SelectShape::Loop | SelectShape::Ring)
+                    && self.mode == Mode::Edit
+                {
+                    self.loop_click(pos, mode);
                 } else if response.clicked_by(PointerButton::Primary) {
                     let picked = self.pick_select(pos);
                     // Ctrl + Shift: the path pick.
@@ -4254,13 +4688,28 @@ impl Canvas {
                         self.select_path(p);
                     } else {
                         self.select(picked.into_iter().collect(), mode);
+                        // A plain click or Ctrl+click makes it the active
+                        // element, even when it was selected already.
+                        if let Some(p) = picked
+                            && matches!(mode, SelectMode::Replace | SelectMode::Add)
+                        {
+                            self.make_active(p);
+                        }
                     }
                 }
             }
         }
 
-        // Where the context menu opens (for Set Pivot Here).
-        if response.secondary_clicked()
+        // Shift+right-click places the 3D cursor; no
+        // menu opens for it.
+        let shift_right = right_click && shift && self.mode == Mode::Edit;
+        if shift_right && let Some(pos) = response.interact_pointer_pos() {
+            self.place_cursor(pos);
+            self.cursor_click = true;
+        }
+        // Where the context menu opens.
+        if right_click
+            && !shift_right
             && let Some(pos) = response.interact_pointer_pos()
         {
             self.menu_point = Some(self.surface_point(pos));
@@ -4269,7 +4718,8 @@ impl Canvas {
         // Right-click selects what is under the cursor unless it is already
         // selected, so the context menu acts on it (SketchUp behaviour).
         if self.mode == Mode::Edit
-            && response.secondary_clicked()
+            && right_click
+            && !shift_right
             && let Some(pos) = response.interact_pointer_pos()
             && let Some(p) = self.pick_at(pos)
             && !self.selection.contains(p)
@@ -4277,10 +4727,32 @@ impl Canvas {
             self.select(vec![p], SelectMode::Replace);
         }
 
-        // Wheel zoom toward the cursor; during a proportional move, the
-        // wheel sets the radius instead.
+        // The wheel and the touchpad: Shift orbits, Ctrl pans, a pinch zooms;
+        // otherwise the wheel (or a two-finger drag) zooms toward the cursor,
+        // or during a proportional move sets the radius.
         if response.hovered() {
-            let scroll = f64::from(ui.input(|i| i.smooth_scroll_delta.y));
+            let w = wheel_input(ui, self.rect.height());
+            if w.shift != Vec2::ZERO {
+                self.camera
+                    .orbit(f64::from(w.shift.x), f64::from(w.shift.y));
+            }
+            if w.ctrl != Vec2::ZERO {
+                self.camera
+                    .pan(f64::from(w.ctrl.x), f64::from(w.ctrl.y), height);
+            }
+            if w.pinch != 1.0
+                && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+            {
+                self.zoom_at(pos, 1.0 / f64::from(w.pinch));
+            }
+            // egui turns Shift and Ctrl scrolling into its own sideways
+            // scroll and zoom; with either held the plain zoom stands aside.
+            let held = ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl);
+            let scroll = if held {
+                0.0
+            } else {
+                f64::from(ui.input(|i| i.smooth_scroll_delta.y))
+            };
             if scroll != 0.0 && self.proportional_moving() {
                 let mut p = self.proportional;
                 p.radius = (p.radius * (-scroll * WHEEL_ZOOM).exp()).clamp(0.001, 1.0e6);
@@ -4338,17 +4810,16 @@ impl Canvas {
             Projection::Perspective => 2.0 * t * (camera.fov_y * 0.5).tan() / height.max(1.0),
             Projection::Parallel => camera.world_per_pixel(height),
         };
-        smith_infer::select::pick_click_in(&self.pick_index.edges, &self.bvh, origin, dir, px_at)
-            .and_then(|p| self.owner_of(p))
+        smith_infer::select::pick_click_in(&self.scene, origin, dir, px_at)
     }
 
     /// The face under `pos`, or the group it belongs to.
     fn face_or_group_at(&self, pos: Pos2) -> Option<Pickable> {
         let aspect = self.aspect();
         let (origin, dir) = self.ray(self.ndc(pos), aspect);
-        self.bvh
+        self.scene
             .ray_cast(origin, dir)
-            .and_then(|hit| self.owner_of(Pickable::Face(hit.face)))
+            .and_then(|hit| self.scene.resolve(hit.copy, Pickable::Face(hit.face)))
     }
 
     /// Ctrl+click: adds the vertices or edges on the shortest way along
@@ -4389,24 +4860,10 @@ impl Canvas {
         };
         let found = if self.select_kind == SelectKind::Vertices {
             // Vertices come from the context itself.
-            smith_infer::select::pick_vertex_in(
-                &self.pick_index.vertices,
-                &self.bvh,
-                origin,
-                dir,
-                px_at,
-            )
-            .map(Pickable::Vertex)
+            smith_infer::select::pick_vertex_in(&self.scene, origin, dir, px_at)
+                .map(Pickable::Vertex)
         } else {
-            smith_infer::select::pick_kind_in(
-                &self.pick_index,
-                &self.bvh,
-                origin,
-                dir,
-                px_at,
-                self.select_kind,
-            )
-            .and_then(|p| self.owner_of(p))
+            smith_infer::select::pick_kind_in(&self.scene, origin, dir, px_at, self.select_kind)
         };
         // Groups and components are picked whole in every mode.
         found.or_else(|| {
@@ -4427,21 +4884,350 @@ impl Canvas {
     /// what they complete or contain, and groups by their boxes; in Present
     /// mode, as before.
     fn rect_select(&self, a: Pos2, b: Pos2, crossing: bool) -> Vec<Pickable> {
-        let picked = self.rect_pick(a, b, crossing);
+        let picked = self.visible_only(self.rect_pick(a, b, crossing));
         if self.mode == Mode::Present {
             return picked;
         }
         let mut picked = picked;
         if self.select_kind == SelectKind::Vertices {
             let to = |p: Pos2| DVec2::new(f64::from(p.x), f64::from(p.y));
-            picked.extend(smith_infer::select::pick_rect_vertices(
-                self.active(),
-                to(a),
-                to(b),
-                |p| self.to_screen(p),
-            ));
+            let vertices =
+                smith_infer::select::pick_rect_vertices(self.active(), to(a), to(b), |p| {
+                    self.to_screen(p)
+                });
+            picked.extend(self.visible_only(vertices));
         }
         self.active().completed(&picked, self.select_kind)
+    }
+
+    /// What `shape` (a lasso or a circle) picks: as [`Canvas::rect_select`],
+    /// without groups' boxes for a circle (it takes what it touches: a
+    /// group's corner inside it).
+    fn shape_select(&self, shape: &smith_infer::select::Shape, crossing: bool) -> Vec<Pickable> {
+        let mut picked = self.visible_only(smith_infer::select::pick_shape(
+            self.active(),
+            shape,
+            crossing,
+            |p| self.to_screen(p),
+        ));
+        for (id, corners) in &self.instance_boxes {
+            if self
+                .active()
+                .instance(*id)
+                .is_none_or(|i| i.hidden || !self.document.layer_visible(i.layer))
+            {
+                continue;
+            }
+            let inside: Vec<bool> = corners
+                .iter()
+                .map(|c| {
+                    self.to_screen(*c)
+                        .is_some_and(|s| shape.contains(DVec2::new(s.x, s.y)))
+                })
+                .collect();
+            let take = if crossing {
+                inside.iter().any(|x| *x)
+            } else {
+                inside.iter().all(|x| *x)
+            };
+            if take {
+                picked.push(Pickable::Instance(*id));
+            }
+        }
+        if self.mode == Mode::Present {
+            return picked;
+        }
+        if self.select_kind == SelectKind::Vertices {
+            let vertices = smith_infer::select::pick_shape_vertices(self.active(), shape, |p| {
+                self.to_screen(p)
+            });
+            picked.extend(self.visible_only(vertices));
+        }
+        self.active().completed(&picked, self.select_kind)
+    }
+
+    /// `items` without what the faces in front hide, when the display style
+    /// hides it (in Shaded and Monochrome only what is
+    /// visible; in X-Ray and Wireframe, front and back alike). Groups pass.
+    fn visible_only(&self, items: Vec<Pickable>) -> Vec<Pickable> {
+        let faces = match self.mode {
+            Mode::Edit => self.edit_style.faces,
+            Mode::Present => self.look.faces,
+        };
+        if matches!(faces, FaceStyle::XRay | FaceStyle::Wireframe) {
+            return items;
+        }
+        items
+            .into_iter()
+            .filter(|p| self.item_visible(*p))
+            .collect()
+    }
+
+    /// Whether any of `item`'s sample points can be seen from the camera.
+    fn item_visible(&self, item: Pickable) -> bool {
+        let e = self.active();
+        let samples: Vec<(DVec3, Option<smith_model::FaceId>)> = match item {
+            Pickable::Vertex(v) => e
+                .vertex(v)
+                .map(|x| vec![(x.position(), None)])
+                .unwrap_or_default(),
+            Pickable::Edge(x) => e
+                .edge_points(x)
+                .map(|(a, b)| {
+                    (0..=4)
+                        .map(|k| (a.lerp(b, f64::from(k) / 4.0), None))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Pickable::Face(f) => e
+                .face_triangles(f)
+                .iter()
+                .take(16)
+                .map(|t| ((t[0] + t[1] + t[2]) / 3.0, Some(f)))
+                .chain(
+                    e.face(f)
+                        .map(|face| e.loop_points(face.outer()))
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| (p, Some(f))),
+                )
+                .collect(),
+            Pickable::Instance(_) | Pickable::Guide(_) => return true,
+        };
+        samples
+            .into_iter()
+            .any(|(p, own)| self.point_visible(p, own))
+    }
+
+    /// Whether `p` (open-context coordinates) can be seen from the camera:
+    /// no face lies in front of it along the ray through its pixel. A hit
+    /// on `own` (the face `p` lies on) does not hide it.
+    fn point_visible(&self, p: DVec3, own: Option<smith_model::FaceId>) -> bool {
+        let Some(s) = self.to_screen(p) else {
+            return false;
+        };
+        let pos = pos2(s.x as f32, s.y as f32);
+        let (origin, dir) = self.ray(self.ndc(pos), self.aspect());
+        let t_point = (p - origin).dot(dir);
+        match self.scene.ray_cast(origin, dir) {
+            None => true,
+            Some(hit) => {
+                (hit.copy.is_none() && Some(hit.face) == own)
+                    || hit.t >= t_point - (1e-4 * t_point.abs()).max(0.01)
+            }
+        }
+    }
+
+    /// The Select tool's shape.
+    pub fn select_shape(&self) -> SelectShape {
+        self.shape
+    }
+
+    /// Makes the Select tool active with `shape`.
+    pub fn set_select_shape(&mut self, shape: SelectShape) {
+        self.set_tool(WorkTool::Select);
+        self.shape = shape;
+        self.lasso.clear();
+        self.circle_painting = false;
+    }
+
+    /// A shape tool's mode (Tweak follows the keys alone: Set).
+    fn shape_mode(&self, shape: SelectShape) -> ShapeMode {
+        match shape {
+            SelectShape::Tweak | SelectShape::Loop | SelectShape::Ring => ShapeMode::Set,
+            SelectShape::Box => self.shape_modes[0],
+            SelectShape::Lasso => self.shape_modes[1],
+            SelectShape::Circle => self.shape_modes[2],
+        }
+    }
+
+    /// Sets a shape tool's mode (Circle has only Set, Extend, Subtract).
+    fn set_shape_mode(&mut self, shape: SelectShape, mode: ShapeMode) {
+        let i = match shape {
+            SelectShape::Tweak | SelectShape::Loop | SelectShape::Ring => return,
+            SelectShape::Box => 0,
+            SelectShape::Lasso => 1,
+            SelectShape::Circle => 2,
+        };
+        if shape == SelectShape::Circle
+            && matches!(mode, ShapeMode::Difference | ShapeMode::Intersect)
+        {
+            return;
+        }
+        self.shape_modes[i] = mode;
+    }
+
+    /// Select Lasso and Select Circle's drags: the lasso gathers its path
+    /// and picks when let go; the circle picks what it touches as it goes.
+    fn shape_drag(&mut self, response: &egui::Response, mode: SelectMode) {
+        let pos = response.interact_pointer_pos();
+        match self.shape {
+            SelectShape::Lasso => {
+                if response.drag_started_by(PointerButton::Primary)
+                    && let Some(p) = pos
+                {
+                    self.lasso = vec![p];
+                } else if response.dragged_by(PointerButton::Primary)
+                    && let Some(p) = pos
+                    && self.lasso.last().is_none_or(|q| q.distance(p) >= 2.0)
+                {
+                    self.lasso.push(p);
+                }
+                if response.drag_stopped_by(PointerButton::Primary) {
+                    let points: Vec<DVec2> = std::mem::take(&mut self.lasso)
+                        .into_iter()
+                        .map(|p| DVec2::new(f64::from(p.x), f64::from(p.y)))
+                        .collect();
+                    if points.len() >= 3 {
+                        let window = smith_infer::select::lasso_is_window(&points);
+                        let shape = smith_infer::select::Shape::Lasso(points);
+                        let picked = self.shape_select(&shape, !window);
+                        self.select(picked, mode);
+                    }
+                }
+            }
+            SelectShape::Circle => {
+                if response.drag_started_by(PointerButton::Primary) {
+                    self.circle_painting = true;
+                    // Set starts afresh; the circle then adds as it goes.
+                    if mode == SelectMode::Replace {
+                        self.select(Vec::new(), SelectMode::Replace);
+                    }
+                }
+                if self.circle_painting
+                    && let Some(p) = pos
+                {
+                    let shape = smith_infer::select::Shape::Circle {
+                        centre: DVec2::new(f64::from(p.x), f64::from(p.y)),
+                        radius: f64::from(self.circle_radius),
+                    };
+                    let picked = self.shape_select(&shape, true);
+                    let how = if mode == SelectMode::Remove {
+                        SelectMode::Remove
+                    } else {
+                        SelectMode::Add
+                    };
+                    if !picked.is_empty() {
+                        self.select(picked, how);
+                    }
+                }
+                if response.drag_stopped_by(PointerButton::Primary) {
+                    self.circle_painting = false;
+                }
+            }
+            SelectShape::Tweak | SelectShape::Box | SelectShape::Loop | SelectShape::Ring => {}
+        }
+    }
+
+    /// The edge under `pos` in the open context, whatever the select mode.
+    fn pick_edge_at(&self, pos: Pos2) -> Option<smith_model::EdgeId> {
+        let aspect = self.aspect();
+        let (origin, dir) = self.ray(self.ndc(pos), aspect);
+        let height = f64::from(self.rect.height());
+        let camera = self.camera;
+        let px_at = move |t: f64| match camera.projection {
+            Projection::Perspective => 2.0 * t * (camera.fov_y * 0.5).tan() / height.max(1.0),
+            Projection::Parallel => camera.world_per_pixel(height),
+        };
+        match smith_infer::select::pick_kind_in(&self.scene, origin, dir, px_at, SelectKind::Edges)
+        {
+            Some(Pickable::Edge(e)) if self.active().edge(e).is_some() => Some(e),
+            _ => None,
+        }
+    }
+
+    /// Loop Select or Ring Select at `pos`: the loop (or ring) of the edge
+    /// under it, in the select mode (Faces: the ring's faces, Blender's
+    /// face loop), joined by `mode`.
+    fn loop_click(&mut self, pos: Pos2, mode: SelectMode) {
+        let Some(edge) = self.pick_edge_at(pos) else {
+            return;
+        };
+        let e = self.active();
+        let picked: Vec<Pickable> = if self.select_kind == SelectKind::Faces {
+            e.edge_ring(edge)
+                .1
+                .into_iter()
+                .map(Pickable::Face)
+                .collect()
+        } else {
+            let edges = if self.shape == SelectShape::Ring {
+                e.edge_ring(edge).0
+            } else {
+                e.edge_loop(edge)
+            };
+            let items: Vec<Pickable> = edges.into_iter().map(Pickable::Edge).collect();
+            e.converted(&items, self.select_kind)
+        };
+        self.select(picked, mode);
+    }
+
+    /// Invert: every shown item of the select mode not selected (Edit mode).
+    fn invert_selection(&mut self) {
+        if self.mode != Mode::Edit {
+            return;
+        }
+        let items = self
+            .active()
+            .inverted(&self.selection.ordered(), self.select_kind);
+        self.select(items, SelectMode::Replace);
+    }
+
+    /// Grow (`grow`) or Shrink the selection by a ring (Edit mode).
+    fn grow_selection(&mut self, grow: bool) {
+        if self.mode != Mode::Edit {
+            return;
+        }
+        let now = self.selection.ordered();
+        let items = if grow {
+            self.active().grown(&now, self.select_kind)
+        } else {
+            self.active().shrunk(&now, self.select_kind)
+        };
+        self.select(items, SelectMode::Replace);
+    }
+
+    /// Operation Inputs for a shape tool: its mode icons, and Select
+    /// Circle's radius.
+    fn shape_inputs(&mut self, ui: &mut Ui) {
+        let shape = self.shape;
+        ui.label(shape.name());
+        let current = self.shape_mode(shape);
+        ui.horizontal(|ui| {
+            for m in ShapeMode::ALL {
+                if shape == SelectShape::Circle
+                    && matches!(m, ShapeMode::Difference | ShapeMode::Intersect)
+                {
+                    continue;
+                }
+                let (rect, r) =
+                    ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::click());
+                let on = m == current;
+                let visuals = ui.style().interact_selectable(&r, on);
+                ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+                paint_mode_icon(ui.painter(), rect.shrink(5.0), m, visuals.fg_stroke.color);
+                if r.on_hover_text(m.name()).clicked() {
+                    self.set_shape_mode(shape, m);
+                }
+            }
+        });
+        if shape == SelectShape::Circle {
+            ui.horizontal(|ui| {
+                ui.label("Radius");
+                let mut r = self.circle_radius;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut r)
+                            .range(2.0..=400.0)
+                            .speed(1.0)
+                            .suffix(" px"),
+                    )
+                    .changed()
+                {
+                    self.circle_radius = r;
+                }
+            });
+        }
     }
 
     fn rect_pick(&self, a: Pos2, b: Pos2, crossing: bool) -> Vec<Pickable> {
@@ -4488,7 +5274,7 @@ impl Canvas {
         let ndc = self.ndc(pos);
         let aspect = self.aspect();
         let (origin, dir) = self.ray(ndc, aspect);
-        self.bvh
+        self.scene
             .ray_cast(origin, dir)
             .map(|hit| self.local.transform_point3(hit.point))
             .unwrap_or_else(|| self.camera.point_on_target_plane(ndc, aspect))
@@ -4518,94 +5304,76 @@ impl Canvas {
         }
     }
 
-    /// Whether Pivot Active is on.
-    pub fn pivot_active(&self) -> bool {
-        self.pivot_active
+    /// The Pivot Point setting.
+    pub fn pivot_point(&self) -> PivotPoint {
+        self.pivot_point
     }
 
-    /// Turns Pivot Active on or off; the active tool follows at once.
-    pub fn set_pivot_active(&mut self, on: bool) {
-        self.pivot_active = on;
-        let pivot = on.then_some(self.local.inverse().transform_point3(self.pivot));
+    /// Sets the Pivot Point setting; the active tool follows at once.
+    pub fn set_pivot_point(&mut self, p: PivotPoint) {
+        self.pivot_point = p;
+        self.feed_pivot();
+    }
+
+    /// Hands the Pivot Point setting to the active tool: the point to work
+    /// about (open-context coordinates) and the mode.
+    fn feed_pivot(&mut self) {
+        let items = self.selection.ordered();
+        let point = self.pivot_centre(&items);
+        let (bounding, each) = (
+            self.pivot_point == PivotPoint::BoundingBox,
+            self.pivot_point == PivotPoint::IndividualOrigins,
+        );
         if let Some(t) = self.draw_tool.as_mut() {
-            t.use_pivot(pivot);
+            t.use_pivot(point);
+            t.use_pivot_mode(bounding, each);
         }
     }
 
-    /// Places the Pivot and turns Pivot Active on.
-    fn set_pivot(&mut self, p: DVec3) {
-        self.pivot = p;
-        self.pivot_tie = None;
-        self.set_pivot_active(true);
+    /// The point the Pivot Point setting works about for `items`, in the
+    /// open context's coordinates: `None` for Point Clicked and Bounding
+    /// Box Center (the tool finds those), and when there is nothing to
+    /// take it from. Individual Origins measures from the median point;
+    /// each piece then turns about its own.
+    fn pivot_centre(&self, items: &[Pickable]) -> Option<DVec3> {
+        match self.pivot_point {
+            PivotPoint::PointClicked | PivotPoint::BoundingBox => None,
+            PivotPoint::Cursor3D => Some(self.local.inverse().transform_point3(self.pivot)),
+            PivotPoint::MedianPoint | PivotPoint::IndividualOrigins => self.median_point(items),
+            PivotPoint::ActiveElement => self.active_centre().or_else(|| self.median_point(items)),
+        }
     }
 
-    /// Ties the Pivot to the one selected item (Set Active Selection): an
-    /// edge's midpoint (a curve's true centre when the edge is part of a
-    /// circle, arc or polygon), a face's centre, or a group's or component's
-    /// box centre. It follows the item from then on.
-    fn tie_pivot(&mut self) {
-        let items: Vec<Pickable> = self.selection.iter().take(2).collect();
-        let [item] = items[..] else {
-            self.message = Some("Select one edge, face or group to tie the Pivot to.".into());
-            return;
-        };
-        self.pivot_tie = Some((self.ctx, item));
-        self.follow_pivot();
-        self.set_pivot_active(true);
+    /// The median point of `items`: the average of their points, a group
+    /// or component counting as its origin.
+    fn median_point(&self, items: &[Pickable]) -> Option<DVec3> {
+        let e = self.active();
+        let mut points: Vec<DVec3> = smith_ops::modify::item_vertices(e, items)
+            .into_iter()
+            .filter_map(|v| e.vertex(v).map(smith_model::Vertex::position))
+            .collect();
+        points.extend(items.iter().filter_map(|p| match p {
+            Pickable::Instance(i) => e.instance(*i).map(|x| x.transform.w_axis.truncate()),
+            _ => None,
+        }));
+        (!points.is_empty())
+            .then(|| points.iter().fold(DVec3::ZERO, |a, p| a + *p) / points.len() as f64)
     }
 
-    /// Moves a tied Pivot to where its item now is; an item that no longer
-    /// exists leaves the Pivot where it was, untied.
-    fn follow_pivot(&mut self) {
-        let Some((ctx, item)) = self.pivot_tie else {
-            return;
-        };
-        let Some(e) = self.document.context(ctx) else {
-            self.pivot_tie = None;
-            return;
-        };
-        let local = match item {
-            Pickable::Edge(id) => e.edge(id).and_then(|edge| {
-                let centre = edge
-                    .curve()
-                    .and_then(|c| e.curve(c))
-                    .and_then(|r| match r.curve() {
-                        smith_geom::curve::Curve::Arc(a) => Some(a.frame().center()),
-                        smith_geom::curve::Curve::Circle(c) => Some(c.frame().center()),
-                        smith_geom::curve::Curve::Polygon(p) => Some(p.frame().center()),
-                        _ => None,
-                    });
-                centre.or_else(|| e.edge_points(id).map(|(a, b)| (a + b) * 0.5))
+    /// The active element's centre: a vertex, its
+    /// position; an edge, its midpoint; a face, the average of its corners;
+    /// a group or component, its origin.
+    fn active_centre(&self) -> Option<DVec3> {
+        let e = self.active();
+        match self.selection.active()? {
+            Pickable::Vertex(v) => e.vertex(v).map(smith_model::Vertex::position),
+            Pickable::Edge(x) => e.edge_points(x).map(|(a, b)| (a + b) * 0.5),
+            Pickable::Face(f) => e.face(f).map(|face| {
+                let pts = e.loop_points(face.outer());
+                pts.iter().fold(DVec3::ZERO, |a, p| a + *p) / pts.len().max(1) as f64
             }),
-            Pickable::Face(id) => e.face(id).map(|f| {
-                let pts = e.loop_points(f.outer());
-                pts.iter().copied().sum::<DVec3>() / pts.len().max(1) as f64
-            }),
-            Pickable::Instance(id) => self
-                .document
-                .instance_boxes(ctx)
-                .get(&id)
-                .map(|c| c.iter().copied().sum::<DVec3>() / 8.0),
-            Pickable::Guide(id) => e.guide(id).map(Guide::anchor),
-            Pickable::Vertex(id) => e.vertex(id).map(smith_model::Vertex::position),
-        };
-        match local {
-            Some(p) => {
-                // The tie's context may be a group placed elsewhere.
-                let mut m = DMat4::IDENTITY;
-                let mut c = None;
-                for id in &self.editing {
-                    if c == ctx {
-                        break;
-                    }
-                    if let Some(inst) = self.document.context(c).and_then(|x| x.instance(*id)) {
-                        m *= inst.transform;
-                        c = Some(inst.definition);
-                    }
-                }
-                self.pivot = m.transform_point3(p);
-            }
-            None => self.pivot_tie = None,
+            Pickable::Instance(i) => e.instance(i).map(|x| x.transform.w_axis.truncate()),
+            Pickable::Guide(_) => None,
         }
     }
 
@@ -4743,16 +5511,15 @@ impl Canvas {
         }
     }
 
-    /// Draws the Pivot marker while Pivot Active is on.
     /// In Edit mode's Vertices mode, every vertex of the open context as a
     /// small dark square; selected vertices as filled squares; and with the
     /// Select tool, a hollow square on the vertex a click would pick.
     fn draw_vertices(&self, ui: &Ui) {
-        let [r, g, b, _] = smith_render::mesh::SELECTED_EDGE_COLOR.map(|c| (c * 255.0) as u8);
-        let colour = Color32::from_rgb(r, g, b);
+        let colour = SELECTED_VERTEX_COLOR;
         let painter = ui.painter();
         let at = |p: DVec3| self.to_screen(p).map(|s| pos2(s.x as f32, s.y as f32));
-        if self.mode == Mode::Edit && self.select_kind == SelectKind::Vertices {
+        let weights_on = self.weights_showing();
+        if self.mode == Mode::Edit && self.select_kind == SelectKind::Vertices && !weights_on {
             let rect = self.rect;
             let dark = Color32::from_gray(40);
             for v in self.active().vertex_ids() {
@@ -4767,13 +5534,25 @@ impl Canvas {
                 }
             }
         }
+        // Over Show Weights' colours, selected vertices are ringed, so
+        // their weight still shows.
+        let weights_shown = self.weights_showing();
         for v in self.selection.vertices() {
             if let Some(c) = self.active().vertex(v).and_then(|x| at(x.position())) {
-                painter.rect_filled(
-                    egui::Rect::from_center_size(c, Vec2::splat(7.0)),
-                    0.0,
-                    colour,
-                );
+                if weights_shown {
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(c, Vec2::splat(9.0)),
+                        0.0,
+                        Stroke::new(1.5, colour),
+                        egui::StrokeKind::Middle,
+                    );
+                } else {
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(c, Vec2::splat(7.0)),
+                        0.0,
+                        colour,
+                    );
+                }
             }
         }
         if self.tool == WorkTool::Select
@@ -4793,20 +5572,423 @@ impl Canvas {
         }
     }
 
+    /// The active element in faint yellow, over the selection's own colour
+    /// and at its weight: a vertex as a square, an edge as a line, a face
+    /// with an outline (Edit mode).
+    fn draw_active(&self, ui: &Ui) {
+        if self.mode != Mode::Edit {
+            return;
+        }
+        let Some(item) = self.selection.active() else {
+            return;
+        };
+        let e = self.active();
+        let at = |p: DVec3| self.to_screen(p).map(|s| pos2(s.x as f32, s.y as f32));
+        let painter = ui.painter();
+        match item {
+            Pickable::Vertex(v) => {
+                if let Some(c) = e.vertex(v).and_then(|x| at(x.position())) {
+                    let r = egui::Rect::from_center_size(c, Vec2::splat(7.0));
+                    painter.rect_filled(r, 0.0, ACTIVE_COLOR);
+                }
+            }
+            Pickable::Edge(x) => {
+                if let Some((a, b)) = e.edge_points(x)
+                    && let (Some(a), Some(b)) = (at(a), at(b))
+                {
+                    painter.line_segment([a, b], Stroke::new(1.5, ACTIVE_COLOR));
+                }
+            }
+            Pickable::Face(f) => {
+                if let Some(face) = e.face(f) {
+                    let pts: Option<Vec<Pos2>> =
+                        e.loop_points(face.outer()).into_iter().map(at).collect();
+                    if let Some(mut pts) = pts {
+                        if let Some(first) = pts.first().copied() {
+                            pts.push(first);
+                        }
+                        painter.add(egui::Shape::line(pts, Stroke::new(1.5, ACTIVE_COLOR)));
+                    }
+                }
+            }
+            Pickable::Instance(_) | Pickable::Guide(_) => {}
+        }
+    }
+
+    /// A snap pie item. Moving geometry is one undo step.
+    fn snap(&mut self, what: Snap) {
+        let items = self.selection.ordered();
+        let world = |c: &Self, p: DVec3| c.local.transform_point3(p);
+        match what {
+            Snap::CursorToOrigin => {
+                self.set_cursor_location(DVec3::ZERO);
+                self.message = Some("Cursor to World Origin".into());
+            }
+            Snap::CursorToSelected => {
+                let at = if self.pivot_point == PivotPoint::BoundingBox {
+                    smith_ops::modify::items_bounds(self.active(), &items, &self.instance_boxes)
+                        .map(|(lo, hi)| (lo + hi) * 0.5)
+                } else {
+                    self.median_point(&items)
+                };
+                match at {
+                    Some(p) => {
+                        let p = world(self, p);
+                        self.set_cursor_location(p);
+                        self.message = Some("Cursor to Selected".into());
+                    }
+                    None => self.message = Some("Select Something First".into()),
+                }
+            }
+            Snap::CursorToActive => match self.active_centre() {
+                Some(p) => {
+                    let p = world(self, p);
+                    self.set_cursor_location(p);
+                    self.message = Some("Cursor to Active".into());
+                }
+                None => self.message = Some("No Active Element".into()),
+            },
+            Snap::SelectionToCursor | Snap::SelectionToCursorKeep => {
+                let target = self.local.inverse().transform_point3(self.pivot);
+                let name = if what == Snap::SelectionToCursor {
+                    "Selection to Cursor"
+                } else {
+                    "Selection to Cursor (Keep Offset)"
+                };
+                self.move_selection_to(
+                    &items,
+                    target,
+                    what == Snap::SelectionToCursorKeep,
+                    None,
+                    name,
+                );
+            }
+            Snap::SelectionToActive => {
+                let active = self.selection.active();
+                let Some(target) = self.active_centre() else {
+                    self.message = Some("No Active Element".into());
+                    return;
+                };
+                self.move_selection_to(&items, target, false, active, "Selection to Active");
+            }
+        }
+    }
+
+    /// Moves `items` (open-context coordinates) to `target`, one undo step
+    /// named `name`: each group or component's origin to it (with
+    /// `keep_offset`, all moved together, their median to it); loose
+    /// geometry moved whole, the median of its points to it. `skip` stays
+    /// put (Selection to Active's active element); with it, loose geometry
+    /// is not moved.
+    fn move_selection_to(
+        &mut self,
+        items: &[Pickable],
+        target: DVec3,
+        keep_offset: bool,
+        skip: Option<Pickable>,
+        name: &str,
+    ) {
+        let e = self.active();
+        let groups: Vec<(Pickable, DVec3)> = items
+            .iter()
+            .filter(|p| Some(**p) != skip)
+            .filter_map(|p| match p {
+                Pickable::Instance(i) => {
+                    e.instance(*i).map(|x| (*p, x.transform.w_axis.truncate()))
+                }
+                _ => None,
+            })
+            .collect();
+        let loose: Vec<Pickable> = if skip.is_some() {
+            Vec::new()
+        } else {
+            items
+                .iter()
+                .copied()
+                .filter(|p| !matches!(p, Pickable::Instance(_) | Pickable::Guide(_)))
+                .collect()
+        };
+        let mover = |items: Vec<Pickable>, delta: DVec3| DrawOp::Move {
+            items,
+            delta,
+            copy: false,
+            copies: 1,
+            divide: false,
+            proportional: None,
+        };
+        let mut ops: Vec<DrawOp> = Vec::new();
+        if keep_offset {
+            if let Some(m) = self.median_point(items) {
+                ops.push(mover(items.to_vec(), target - m));
+            }
+        } else {
+            for (p, origin) in &groups {
+                ops.push(mover(vec![*p], target - *origin));
+            }
+            if let Some(m) = self.median_point(&loose) {
+                ops.push(mover(loose.clone(), target - m));
+            }
+        }
+        let ops: Vec<DrawOp> = ops
+            .into_iter()
+            .filter(|op| matches!(op, DrawOp::Move { delta, .. } if delta.length() > 1e-9))
+            .collect();
+        if ops.is_empty() {
+            self.message = Some(if items.is_empty() {
+                "Select Something First".into()
+            } else {
+                format!("{name}: Nothing to Move")
+            });
+            return;
+        }
+        let ctx = self.ctx;
+        let result = self.document.transaction(name, |d| {
+            for op in &ops {
+                run_draw(d, ctx, op)?;
+            }
+            Ok(())
+        });
+        self.message = Some(match &result {
+            Ok(())
+                if skip.is_some() && items.iter().any(|p| !matches!(p, Pickable::Instance(_))) =>
+            {
+                format!("{name}: Loose Geometry Not Moved")
+            }
+            Ok(()) => name.to_owned(),
+            Err(e) => format!("Couldn't move: {e}."),
+        });
+        self.after_change();
+    }
+
+    /// Set Origin on group or component `id` of the open context (UI
+    /// standard §2.4), one undo step: `k` 0 Geometry to Origin (its
+    /// geometry moved so its median point sits on the origin), 1 Origin to
+    /// Geometry (the median of its points, else its box centre), 2 Origin
+    /// to 3D Cursor, 3 Origin to Center of Mass (Surface), 4 Origin to
+    /// Center of Mass (Volume; closed solids only). Moving the origin
+    /// leaves the geometry where it is; every copy of a component follows.
+    fn set_origin(&mut self, id: InstanceId, k: u8) {
+        let ctx = self.ctx;
+        let Some(inst) = self.active().instance(id).cloned() else {
+            return;
+        };
+        let Some(def) = self.document.definition_entities(inst.definition) else {
+            return;
+        };
+        let points: Vec<DVec3> = def
+            .vertex_ids()
+            .filter_map(|v| def.vertex(v).map(smith_model::Vertex::position))
+            .collect();
+        let median = (!points.is_empty())
+            .then(|| points.iter().fold(DVec3::ZERO, |a, p| a + *p) / points.len() as f64)
+            .or_else(|| {
+                self.document
+                    .definition_bounds(inst.definition)
+                    .map(|(lo, hi)| (lo + hi) * 0.5)
+            });
+        // The new origin, in the group's own coordinates.
+        let centre: Result<Option<DVec3>, &str> = match k {
+            0 | 1 => Ok(median),
+            2 => Ok(Some(inst.transform.inverse().transform_point3(
+                self.local.inverse().transform_point3(self.pivot),
+            ))),
+            3 => Ok(surface_centroid(def)),
+            _ => volume_centroid(def),
+        };
+        let centre = match centre {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                self.message = Some("Nothing in It to Measure".into());
+                return;
+            }
+            Err(why) => {
+                self.message = Some(why.into());
+                return;
+            }
+        };
+        let label = self.command_label(Command::SetOrigin(k));
+        if k == 0 {
+            // Geometry to Origin: the geometry moves, the origin stays.
+            let items = def.all_pickables();
+            let op = DrawOp::Move {
+                items,
+                delta: -centre,
+                copy: false,
+                copies: 1,
+                divide: false,
+                proportional: None,
+            };
+            let defn = inst.definition;
+            let result = self
+                .document
+                .transaction("Set Origin", |d| run_draw(d, Some(defn), &op).map(|_| ()));
+            self.message = Some(match result {
+                Ok(()) => label,
+                Err(e) => format!("Couldn't set the origin: {e}."),
+            });
+            self.after_change();
+            return;
+        }
+        let mut frame = inst.transform;
+        frame.w_axis = inst.transform.transform_point3(centre).extend(1.0);
+        self.instance_op("Set Origin", |d| {
+            smith_ops::organize::change_axes(d, ctx, id, frame)
+        });
+        if !self
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Couldn't"))
+        {
+            self.message = Some(label);
+        }
+    }
+
+    /// Origins: each selected group or component's
+    /// origin as Blender's dot, the active one yellow, the others orange
+    /// (Edit mode).
+    fn draw_origins(&self, ui: &Ui) {
+        if self.mode != Mode::Edit {
+            return;
+        }
+        let active = self.selection.active();
+        let e = self.active();
+        let painter = ui.painter();
+        for i in self.selection.instances() {
+            let Some(inst) = e.instance(i) else { continue };
+            let p = self
+                .local
+                .transform_point3(inst.transform.w_axis.truncate());
+            let Some(s) = self.to_screen(p) else { continue };
+            let c = pos2(s.x as f32, s.y as f32);
+            let fill = if active == Some(Pickable::Instance(i)) {
+                Color32::from_rgb(255, 205, 40)
+            } else {
+                Color32::from_rgb(240, 130, 20)
+            };
+            painter.circle_filled(c, 4.0, fill);
+            painter.circle_stroke(c, 4.0, Stroke::new(1.0, Color32::from_gray(20)));
+        }
+    }
+
+    /// The 3D cursor, as Blender's: a ring of red and white quarters with
+    /// cross hairs (Edit mode).
     fn draw_pivot(&self, ui: &Ui) {
-        if !self.pivot_active {
+        if self.mode != Mode::Edit {
             return;
         }
         let Some(s) = self.to_screen(self.pivot) else {
             return;
         };
         let c = pos2(s.x as f32, s.y as f32);
-        let colour = Color32::from_rgb(230, 120, 0);
-        let stroke = Stroke::new(2.0, colour);
         let painter = ui.painter();
-        painter.circle_stroke(c, 7.0, stroke);
-        painter.line_segment([c - Vec2::new(11.0, 0.0), c + Vec2::new(11.0, 0.0)], stroke);
-        painter.line_segment([c - Vec2::new(0.0, 11.0), c + Vec2::new(0.0, 11.0)], stroke);
+        let r = 9.0;
+        for k in 0..8 {
+            let a0 = k as f32 * std::f32::consts::FRAC_PI_4;
+            let pts: Vec<Pos2> = (0..=6)
+                .map(|i| {
+                    let a = a0 + std::f32::consts::FRAC_PI_4 * i as f32 / 6.0;
+                    c + egui::vec2(a.cos(), a.sin()) * r
+                })
+                .collect();
+            let colour = if k % 2 == 0 {
+                Color32::from_rgb(220, 30, 30)
+            } else {
+                Color32::WHITE
+            };
+            painter.add(egui::Shape::line(pts, Stroke::new(2.0, colour)));
+        }
+        let hair = Stroke::new(1.0, Color32::from_gray(20));
+        for d in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+            painter.line_segment([c + d * (r + 3.0), c + d * (r + 11.0)], hair);
+        }
+    }
+
+    /// The 3D cursor's location (world, mm).
+    pub fn cursor_location(&self) -> DVec3 {
+        self.pivot
+    }
+
+    /// Moves the 3D cursor to `p` (world, mm); a tool working about it
+    /// follows.
+    pub fn set_cursor_location(&mut self, p: DVec3) {
+        if p.is_finite() {
+            self.pivot = p;
+            self.feed_pivot();
+        }
+    }
+
+    /// The 3D cursor's rotation, X, Y, Z in degrees.
+    pub fn cursor_rotation(&self) -> DVec3 {
+        self.cursor_rotation
+    }
+
+    /// View → 3D Cursor.
+    pub fn cursor_panel(&self) -> bool {
+        self.cursor_panel
+    }
+
+    /// Shows or hides the 3D cursor's fields in Operation Inputs.
+    pub fn set_cursor_panel(&mut self, on: bool) {
+        self.cursor_panel = on;
+    }
+
+    /// Shift+right-click: the 3D cursor onto the surface under `pos`, at
+    /// the depth of the geometry there; on empty canvas, in the plane
+    /// through the cursor square to the view (Blender's). It is turned to
+    /// the view.
+    fn place_cursor(&mut self, pos: Pos2) {
+        let aspect = self.aspect();
+        let (o, d) = self.camera.ray(self.ndc(pos), aspect);
+        let hit = {
+            let (lo, ld) = self.ray(self.ndc(pos), aspect);
+            self.scene
+                .ray_cast(lo, ld)
+                .map(|h| self.local.transform_point3(h.point))
+        };
+        let at = hit.or_else(|| {
+            let denom = d.dot(d);
+            (denom > 0.0).then(|| {
+                let t = (self.pivot - o).dot(d) / denom;
+                o + d * t.max(0.0)
+            })
+        });
+        if let Some(p) = at {
+            self.set_cursor_location(p);
+            self.cursor_rotation =
+                view_euler(self.camera.eye(), self.camera.target, self.camera.up());
+            self.message = Some("3D Cursor Placed".into());
+        }
+    }
+
+    /// Operation Inputs while View → 3D Cursor is on: Location X, Y, Z (mm)
+    /// and Rotation X, Y, Z (degrees), typed.
+    fn cursor_inputs(&mut self, ui: &mut Ui) {
+        ui.label("3D Cursor");
+        let mut loc = self.cursor_location();
+        let mut rot = self.cursor_rotation();
+        egui::Grid::new("cursor_inputs")
+            .num_columns(2)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                for (label, v, suffix) in [
+                    ("Location X", &mut loc.x, " mm"),
+                    ("Location Y", &mut loc.y, " mm"),
+                    ("Location Z", &mut loc.z, " mm"),
+                    ("Rotation X", &mut rot.x, "°"),
+                    ("Rotation Y", &mut rot.y, "°"),
+                    ("Rotation Z", &mut rot.z, "°"),
+                ] {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(v).speed(0.5).suffix(suffix));
+                    ui.end_row();
+                }
+            });
+        if loc != self.pivot {
+            self.set_cursor_location(loc);
+        }
+        if rot.is_finite() {
+            self.cursor_rotation = rot;
+        }
     }
 
     // ----- context menu ------------------------------------------
@@ -4940,9 +6122,6 @@ impl Canvas {
             Command::SelectBoundingEdges => "Bounding Edges".into(),
             Command::SelectConnectedFaces => "Connected Faces".into(),
             Command::SelectAll => "Select All".into(),
-            Command::SetPivotHere => "Set Pivot Here".into(),
-            Command::PivotToOrigin => "Pivot to Origin".into(),
-            Command::PivotToSelection => "Set Active Selection".into(),
             Command::AlignTo(a) => format!("Align to {}", AXES[usize::from(a.min(2))]),
             Command::FlipAlong(a) => format!("Flip Along {}", AXES[usize::from(a.min(2))]),
             Command::ReverseFaces => "Reverse Faces".into(),
@@ -4964,6 +6143,14 @@ impl Canvas {
             .into(),
             Command::ResetScale => "Reset Scale".into(),
             Command::ChangeAxes => "Change Axes".into(),
+            Command::SetOrigin(k) => [
+                "Geometry to Origin",
+                "Origin to Geometry",
+                "Origin to 3D Cursor",
+                "Origin to Center of Mass (Surface)",
+                "Origin to Center of Mass (Volume)",
+            ][usize::from(k.min(4))]
+            .into(),
             Command::EditShape => "Edit Shape".into(),
             // Named for what the selected group was made by.
             Command::EditSweep => match self.selected_sweep() {
@@ -4993,9 +6180,11 @@ impl Canvas {
                     || !a.hidden_faces().is_empty()
                     || !a.hidden_instances().is_empty()
             }
-            Command::EditGroup | Command::Explode | Command::ResetScale | Command::ChangeAxes => {
-                unlocked_one
-            }
+            Command::EditGroup
+            | Command::Explode
+            | Command::ResetScale
+            | Command::ChangeAxes
+            | Command::SetOrigin(_) => unlocked_one,
             Command::EditCurve => self.selected_curve().is_some(),
             Command::EditShape => unlocked_one && self.selected_shape().is_some(),
             Command::EditSweep => unlocked_one && self.selected_sweep().is_some(),
@@ -5007,9 +6196,6 @@ impl Canvas {
                 !self.active().connected_faces(&self.selection).is_empty()
             }
             Command::SelectAll | Command::ZoomExtents => true,
-            Command::SetPivotHere => self.menu_point.is_some(),
-            Command::PivotToOrigin => true,
-            Command::PivotToSelection => self.selection.iter().count() == 1,
             Command::AlignTo(_) | Command::FlipAlong(_) => has,
             Command::ReverseFaces => self.selection.faces().next().is_some(),
             Command::OrientFaces | Command::AlignView => self.single_face().is_some(),
@@ -5065,16 +6251,6 @@ impl Canvas {
                 self.select(f, SelectMode::Add);
             }
             Command::SelectAll => self.apply(Action::SelectAll),
-            Command::SetPivotHere => {
-                if let Some(p) = self.menu_point {
-                    self.set_pivot(p);
-                }
-            }
-            Command::PivotToOrigin => {
-                let origin = self.axes.origin;
-                self.set_pivot(origin);
-            }
-            Command::PivotToSelection => self.tie_pivot(),
             Command::AlignTo(a) => self.align_selection(usize::from(a.min(2))),
             Command::FlipAlong(a) => self.flip_selection(usize::from(a.min(2))),
             Command::ReverseFaces => self.apply(Action::ReverseFaces),
@@ -5161,6 +6337,11 @@ impl Canvas {
                     });
                 }
             }
+            Command::SetOrigin(k) => {
+                if let Some(i) = self.single_instance() {
+                    self.set_origin(i, k);
+                }
+            }
         }
     }
 
@@ -5184,14 +6365,27 @@ impl Canvas {
 
     // ----- view pie ------------------------------------------------------------
 
-    /// Which pie choice the cursor points at, if it is outside the dead zone.
-    fn pie_choice(centre: Pos2, cursor: Pos2) -> Option<usize> {
+    /// The open pie's items: label and angle.
+    fn pie_items(&self) -> Vec<(&'static str, f32)> {
+        match self.pie_kind {
+            PieKind::View => PIE.iter().map(|(l, a, _)| (*l, *a)).collect(),
+            PieKind::Pivot => PIVOT_PIE.iter().map(|(l, a, _)| (*l, *a)).collect(),
+            PieKind::Snap => SNAP_PIE.iter().map(|(l, a, _)| (*l, *a)).collect(),
+        }
+    }
+
+    /// The open pie's item in the cursor's 45° sector, if any.
+    fn pie_choice(&self, centre: Pos2, cursor: Pos2) -> Option<usize> {
         let d = cursor - centre;
         if d.length() < PIE_DEAD {
             return None;
         }
         let angle = (-d.y).atan2(d.x).to_degrees().rem_euclid(360.0);
-        Some((((angle + 22.5) / 45.0).floor() as usize) % PIE.len())
+        let sector = (((angle + 22.5) / 45.0).floor() as usize) % 8;
+        let at = sector as f32 * 45.0;
+        self.pie_items()
+            .iter()
+            .position(|(_, a)| (*a - at).abs() < 0.5)
     }
 
     /// Opens, drives and closes the view pie. Returns `true` while it is open,
@@ -5205,15 +6399,28 @@ impl Canvas {
         }
         let Some(centre) = self.pie else { return false };
         let cursor = ui.input(|i| i.pointer.hover_pos()).unwrap_or(centre);
-        let choice = Self::pie_choice(centre, cursor);
+        let choice = self.pie_choice(centre, cursor);
         let clicked = ui.input(|i| i.pointer.primary_clicked());
-        let released = ui.input(|i| i.key_released(Key::Backtick));
+        // Released over a choice: the key that opened it (the snap pie:
+        // Tab+U's U, or Shift+S's S).
+        let released = ui.input(|i| match self.pie_kind {
+            PieKind::View => i.key_released(Key::Backtick),
+            PieKind::Pivot => i.key_released(Key::Period),
+            PieKind::Snap => i.key_released(Key::U) || i.key_released(Key::S),
+        });
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.pie = None;
         } else if clicked || (released && choice.is_some()) {
             self.pie = None;
             if let Some(i) = choice {
-                self.apply(PIE[i].2);
+                match self.pie_kind {
+                    PieKind::Pivot => {
+                        self.set_pivot_point(PIVOT_PIE[i].2);
+                        self.message = Some(format!("Pivot Point: {}", PIVOT_PIE[i].0));
+                    }
+                    PieKind::Snap => self.snap(SNAP_PIE[i].2),
+                    PieKind::View => self.apply(PIE[i].2),
+                }
             }
         }
         true
@@ -5223,10 +6430,19 @@ impl Canvas {
         let Some(centre) = self.pie else { return };
         let painter = ui.painter();
         let cursor = ui.input(|i| i.pointer.hover_pos()).unwrap_or(centre);
-        let choice = Self::pie_choice(centre, cursor);
+        let choice = self.pie_choice(centre, cursor);
         painter.circle_stroke(centre, PIE_DEAD, Stroke::new(1.0, Color32::from_gray(120)));
         let font = egui::FontId::proportional(14.0);
-        for (i, (label, deg, _)) in PIE.iter().enumerate() {
+        let items = self.pie_items();
+        // The current Pivot Point is ringed.
+        let current = (self.pie_kind == PieKind::Pivot)
+            .then(|| {
+                PIVOT_PIE
+                    .iter()
+                    .position(|(_, _, p)| *p == self.pivot_point)
+            })
+            .flatten();
+        for (i, (label, deg)) in items.iter().enumerate() {
             let a = deg.to_radians();
             let at = centre + egui::vec2(a.cos(), -a.sin()) * PIE_RADIUS;
             let galley = painter.layout_no_wrap((*label).to_owned(), font.clone(), Color32::BLACK);
@@ -5250,9 +6466,17 @@ impl Canvas {
                 egui::StrokeKind::Inside,
             );
             painter.text(at, egui::Align2::CENTER_CENTER, *label, font.clone(), text);
+            if current == Some(i) {
+                painter.rect_stroke(
+                    box_rect.expand(3.0),
+                    8.0,
+                    Stroke::new(1.5, Color32::from_rgb(60, 110, 230)),
+                    egui::StrokeKind::Outside,
+                );
+            }
         }
         if let Some(i) = choice {
-            let a = PIE[i].1.to_radians();
+            let a = items[i].1.to_radians();
             painter.line_segment(
                 [
                     centre,
@@ -5271,7 +6495,11 @@ impl Canvas {
         if ui.ctx().egui_wants_keyboard_input() || self.mode != Mode::Edit {
             return false;
         }
-        let starts = |c: char| c.is_ascii_digit() || ".-[<*/(".contains(c);
+        // `.` starts a value only while a tool waits for one; otherwise it
+        // is the Pivot Point pie's key.
+        let dot_types = self.draw_tool.is_some();
+        let starts =
+            |c: char| c.is_ascii_digit() || "-[<*/(".contains(c) || (c == '.' && dot_types);
         let texts: Vec<String> = ui.input(|i| {
             i.events
                 .iter()
@@ -5333,7 +6561,7 @@ impl Canvas {
                     entities: ctx_of(&self.document, self.ctx),
                     axes: &self.axes_ctx,
                     instances: &self.instance_boxes,
-                    instance_lines: &self.instance_lines,
+                    instance_lines: &self.scene,
                     pixel,
                     cursor: self.cursor,
                 };
@@ -5377,7 +6605,7 @@ impl Canvas {
             entities: ctx_of(&self.document, self.ctx),
             axes: &self.axes_ctx,
             instances: &self.instance_boxes,
-            instance_lines: &self.instance_lines,
+            instance_lines: &self.scene,
             pixel,
             cursor: self.cursor,
         };
@@ -5477,7 +6705,7 @@ impl Canvas {
                 entities: ctx_of(&self.document, self.ctx),
                 axes: &self.axes_ctx,
                 instances: &self.instance_boxes,
-                instance_lines: &self.instance_lines,
+                instance_lines: &self.scene,
                 pixel: 0.0,
                 cursor: self.cursor,
             })
@@ -5499,8 +6727,7 @@ impl Canvas {
             })
             .collect();
         let q = Query {
-            entities: ctx_snap(&self.document, self.ctx, self.snap.as_ref()),
-            bvh: &self.bvh,
+            scene: &self.scene,
             origin,
             dir,
             cursor: DVec2::new(f64::from(pos.x), f64::from(pos.y)),
@@ -5517,28 +6744,7 @@ impl Canvas {
             box_centres: &box_centres,
             guides: self.show_guides,
         };
-        let mut inf = infer(&q);
-        // A snap onto a group's geometry names the group, and carries the
-        // face's normal so tools can still turn or lock to it.
-        if let Some(e) = inf.entity
-            && let Some(s) = self.snap.as_ref()
-            && !matches!(e, Pickable::Instance(_))
-        {
-            let outside = s.is_outside(e);
-            let owner = s.owner(e);
-            if (outside || owner.is_some())
-                && let Pickable::Face(f) = e
-            {
-                inf.normal = s.entities.face(f).map(|x| x.plane().normal());
-            }
-            // Outside the group being edited: a place to snap to, nothing
-            // to take or cut.
-            if outside {
-                inf.entity = None;
-            } else if let Some(o) = owner {
-                inf.entity = Some(Pickable::Instance(o));
-            }
-        }
+        let inf = infer(&q);
         // The inference shown on the previous frame: where the button went down
         // when a drag has just started.
         let before = self.inference;
@@ -5671,7 +6877,7 @@ impl Canvas {
                 entities: ctx_of(&self.document, self.ctx),
                 axes: &self.axes_ctx,
                 instances: &self.instance_boxes,
-                instance_lines: &self.instance_lines,
+                instance_lines: &self.scene,
                 pixel,
                 cursor: self.cursor,
             };
@@ -5690,7 +6896,7 @@ impl Canvas {
                         entities: ctx_of(&self.document, self.ctx),
                         axes: &self.axes_ctx,
                         instances: &self.instance_boxes,
-                        instance_lines: &self.instance_lines,
+                        instance_lines: &self.scene,
                         pixel,
                         cursor: self.cursor,
                     };
@@ -5803,7 +7009,7 @@ impl Canvas {
                 entities: ctx_of(&self.document, self.ctx),
                 axes: &self.axes_ctx,
                 instances: &self.instance_boxes,
-                instance_lines: &self.instance_lines,
+                instance_lines: &self.scene,
                 pixel: self.pixel_at(inf.point),
                 cursor: self.cursor,
             };
@@ -6173,9 +7379,8 @@ impl Canvas {
     fn guide_paint(&self) -> Vec<egui::Shape> {
         let k = self.overlay_scale;
         let stroke = Stroke::new(k, GUIDE_COLOR);
-        let seen = ctx_snap(&self.document, self.ctx, self.snap.as_ref());
         let mut out = Vec::new();
-        for (_, g) in seen.guides() {
+        for (_, g) in self.scene.guides() {
             match *g {
                 Guide::Line { point, direction } => {
                     let Some([a, b]) = self.guide_on_screen(point, direction) else {
@@ -6204,7 +7409,7 @@ impl Canvas {
     /// of the face counts as in front, so guides lying on faces show.
     fn behind_face(&self, at: Pos2, on_ray: impl Fn(DVec3, DVec3) -> DVec3) -> bool {
         let (o, d) = self.ray(self.ndc(at), self.aspect());
-        let Some(hit) = self.bvh.ray_cast(o, d) else {
+        let Some(hit) = self.scene.ray_cast(o, d) else {
             return false;
         };
         let t = (on_ray(o, d) - o).dot(d);
@@ -6282,6 +7487,26 @@ impl Canvas {
     }
 
     fn draw_selection_rect(&self, ui: &Ui) {
+        // The lasso as drawn, and Select Circle's circle at the pointer.
+        if self.tool == WorkTool::Select && self.nav == NavTool::None {
+            if self.shape == SelectShape::Lasso && self.lasso.len() >= 2 {
+                let mut pts = self.lasso.clone();
+                pts.push(self.lasso[0]);
+                ui.painter().extend(egui::Shape::dashed_line(
+                    &pts,
+                    Stroke::new(1.0, RECT_COLOR),
+                    6.0,
+                    4.0,
+                ));
+            }
+            if self.shape == SelectShape::Circle
+                && let Some(at) = ui.input(|i| i.pointer.hover_pos())
+                && self.rect.contains(at)
+            {
+                ui.painter()
+                    .circle_stroke(at, self.circle_radius, Stroke::new(1.0, RECT_COLOR));
+            }
+        }
         let (Some(start), Some(now)) = (self.drag_start, ui.input(|i| i.pointer.hover_pos()))
         else {
             return;
@@ -6680,16 +7905,9 @@ struct Chain {
     count: u32,
 }
 
-/// Bounds of a mesh's face and edge vertices (relative positions + origin).
+/// Bounds of what a mesh draws, in world coordinates.
 fn mesh_bounds(mesh: &SceneMesh) -> Option<(DVec3, DVec3)> {
-    let mut it = mesh
-        .faces
-        .iter()
-        .map(|v| v.position)
-        .chain(mesh.edges.iter().map(|v| v.position))
-        .map(|p| DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) + mesh.origin);
-    let first = it.next()?;
-    Some(it.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+    mesh.bounds()
 }
 
 /// A Operation Inputs field's text when not being edited: live values rounded to
@@ -6815,16 +8033,6 @@ pub enum OutlinerChange {
     Hide(bool),
 }
 
-/// What picking and inference look at: the snapping view when there is one,
-/// else the context itself.
-fn ctx_snap<'a>(
-    d: &'a Document,
-    ctx: Option<DefinitionId>,
-    snap: Option<&'a SnapView>,
-) -> &'a Entities {
-    snap.map_or_else(|| ctx_of(d, ctx), |s| &s.entities)
-}
-
 /// The geometry of context `ctx` (`None`: the root). A free function, so it
 /// borrows only the document while a tool is borrowed mutably.
 fn ctx_of(d: &Document, ctx: Option<DefinitionId>) -> &Entities {
@@ -6832,6 +8040,525 @@ fn ctx_of(d: &Document, ctx: Option<DefinitionId>) -> &Entities {
 }
 
 /// The geometry of context `ctx` (`None`: the root), for an operation.
+/// The Vertex Groups tab's state, for the open context.
+#[derive(Debug, Clone)]
+struct VertexGroupState {
+    /// The active group: every button acts on it alone.
+    active: Option<VertexGroupId>,
+    /// The context it belongs to (group keys are per context).
+    active_in: Option<DefinitionId>,
+    /// The weight Assign gives (the panel's Weight, Blender's default 1).
+    weight: f32,
+    /// View → Vertex Group Weights: the active group's weights shown.
+    show: bool,
+    /// Zero Weights: which vertices with no weight are shown black.
+    zero: ZeroWeights,
+    /// The tab is open (set by the shell each frame).
+    panel_open: bool,
+}
+
+impl Default for VertexGroupState {
+    fn default() -> Self {
+        Self {
+            active: None,
+            active_in: None,
+            weight: 1.0,
+            show: false,
+            zero: ZeroWeights::None,
+            panel_open: false,
+        }
+    }
+}
+
+/// Zero Weights, beside View → Vertex Group Weights (Blender's
+/// `vertex_group_user`): which vertices with no weight show black.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroWeights {
+    /// None: a vertex not in the active group shows as weight 0 (blue).
+    None,
+    /// Active: a vertex not in the active group shows black.
+    Active,
+    /// All: a vertex in no group at all shows black.
+    All,
+}
+
+impl ZeroWeights {
+    /// Every choice, in Blender's order.
+    pub const ALL: [ZeroWeights; 3] = [ZeroWeights::None, ZeroWeights::Active, ZeroWeights::All];
+
+    /// Its name on screen.
+    pub fn name(self) -> &'static str {
+        match self {
+            ZeroWeights::None => "None",
+            ZeroWeights::Active => "Active",
+            ZeroWeights::All => "All",
+        }
+    }
+}
+
+/// An item of the specials menu (▾), in Blender's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VertexGroupSpecial {
+    /// Sort by Name.
+    SortByName,
+    /// Copy Vertex Group.
+    Copy,
+    /// Mirror Vertex Group.
+    Mirror,
+    /// Remove from All Groups.
+    RemoveFromAll,
+    /// Clear Active Group.
+    ClearActive,
+    /// Delete All Unlocked Groups.
+    DeleteUnlocked,
+    /// Delete All Groups.
+    DeleteAll,
+    /// Lock All.
+    LockAll,
+    /// Unlock All.
+    UnlockAll,
+    /// Lock Invert All.
+    LockInvert,
+}
+
+/// The rotation (X, Y, Z Euler angles in degrees, applied X then Y then Z)
+/// of a frame turned to the view: X the view's right, Y its up, Z toward
+/// the eye (the 3D cursor placed by a click, turned to the view).
+fn view_euler(eye: DVec3, target: DVec3, up: DVec3) -> DVec3 {
+    let z = (eye - target).normalize_or(DVec3::Z);
+    let x = up.cross(z).normalize_or(DVec3::X);
+    let y = z.cross(x);
+    // R = Rz · Ry · Rx; columns x, y, z.
+    let ry = (-x.z).clamp(-1.0, 1.0).asin();
+    let (rx, rz) = if ry.cos().abs() > 1e-9 {
+        (y.z.atan2(z.z), x.y.atan2(x.x))
+    } else {
+        (0.0, (-y.x).atan2(y.y))
+    };
+    DVec3::new(rx, ry, rz) * (180.0 / std::f64::consts::PI)
+}
+
+/// The area-weighted centre of `e`'s faces (Center of Mass (Surface)).
+fn surface_centroid(e: &Entities) -> Option<DVec3> {
+    let mut area = 0.0;
+    let mut sum = DVec3::ZERO;
+    for f in e.face_ids() {
+        for [a, b, c] in e.face_triangles(f) {
+            let w = (b - a).cross(c - a).length() * 0.5;
+            area += w;
+            sum += (a + b + c) / 3.0 * w;
+        }
+    }
+    (area > 1e-12).then(|| sum / area)
+}
+
+/// The volume centre of `e` (Center of Mass (Volume)), when its faces close
+/// a solid (every edge shared by two faces); a closed shell turned inward
+/// gives the same centre.
+fn volume_centroid(e: &Entities) -> Result<Option<DVec3>, &'static str> {
+    if e.face_count() == 0 {
+        return Ok(None);
+    }
+    let closed = e
+        .edge_ids()
+        .all(|x| e.edge(x).is_some_and(|edge| edge.faces().len() == 2));
+    if !closed {
+        return Err("The Group Is Not a Closed Solid");
+    }
+    let mut volume = 0.0;
+    let mut sum = DVec3::ZERO;
+    for f in e.face_ids() {
+        for [a, b, c] in e.face_triangles(f) {
+            let v = a.dot(b.cross(c)) / 6.0;
+            volume += v;
+            sum += (a + b + c) / 4.0 * v;
+        }
+    }
+    if volume.abs() < 1e-12 {
+        return Err("The Group Is Not a Closed Solid");
+    }
+    Ok(Some(sum / volume))
+}
+
+/// A shape tool's mode icon: two overlapping squares, the selection's part
+/// filled as the mode leaves it (Blender's).
+fn paint_mode_icon(painter: &egui::Painter, rect: Rect, mode: ShapeMode, colour: Color32) {
+    let s = rect.width().min(rect.height());
+    let a = Rect::from_min_size(rect.min, egui::vec2(s * 0.62, s * 0.62));
+    let b = Rect::from_min_size(
+        rect.min + egui::vec2(s * 0.38, s * 0.38),
+        egui::vec2(s * 0.62, s * 0.62),
+    );
+    let both = a.intersect(b);
+    let fill = colour.gamma_multiply(0.7);
+    match mode {
+        ShapeMode::Set => {
+            painter.rect_filled(b, 0.0, fill);
+        }
+        ShapeMode::Extend => {
+            painter.rect_filled(a, 0.0, fill);
+            painter.rect_filled(b, 0.0, fill);
+        }
+        ShapeMode::Subtract => {
+            painter.rect_filled(a, 0.0, fill);
+            painter.rect_filled(both, 0.0, Color32::TRANSPARENT);
+            painter.rect_filled(both, 0.0, colour.gamma_multiply(0.15));
+        }
+        ShapeMode::Difference => {
+            painter.rect_filled(a, 0.0, fill);
+            painter.rect_filled(b, 0.0, fill);
+            painter.rect_filled(both, 0.0, colour.gamma_multiply(0.15));
+        }
+        ShapeMode::Intersect => {
+            painter.rect_filled(both, 0.0, fill);
+        }
+    }
+    let stroke = Stroke::new(1.0, colour);
+    painter.rect_stroke(a, 0.0, stroke, egui::StrokeKind::Inside);
+    painter.rect_stroke(b, 0.0, stroke, egui::StrokeKind::Inside);
+}
+
+/// Blender's weight colours: blue at 0, green at 0.5, red at 1.
+fn weight_colour(w: f32) -> Color32 {
+    let w = w.clamp(0.0, 1.0);
+    // Hue from 240° (blue) down to 0° (red), full saturation and value.
+    let h = (1.0 - w) * 4.0; // 0..4 sextants: red, yellow, green, cyan, blue
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        _ => (0.0, x, 1.0),
+    };
+    Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+}
+
+impl Canvas {
+    /// The open context's vertex groups, in list order: key, name and
+    /// whether its weights are locked.
+    pub fn vertex_groups(&self) -> Vec<(VertexGroupId, String, bool)> {
+        let e = self.active();
+        e.vertex_group_ids()
+            .filter_map(|g| {
+                e.vertex_group(g)
+                    .map(|x| (g, x.name().to_owned(), x.locked()))
+            })
+            .collect()
+    }
+
+    /// The active group, if it is in the open context.
+    pub fn active_vertex_group(&self) -> Option<VertexGroupId> {
+        if self.vg.active_in != self.ctx {
+            return None;
+        }
+        self.vg
+            .active
+            .filter(|g| self.active().vertex_group(*g).is_some())
+    }
+
+    /// Makes group `g` the active one.
+    pub fn set_active_vertex_group(&mut self, g: VertexGroupId) {
+        self.vg.active = Some(g);
+        self.vg.active_in = self.ctx;
+    }
+
+    /// View → Vertex Group Weights.
+    pub fn show_weights(&self) -> bool {
+        self.vg.show
+    }
+
+    /// Sets View → Vertex Group Weights.
+    pub fn set_show_weights(&mut self, on: bool) {
+        self.vg.show = on;
+    }
+
+    /// Zero Weights.
+    pub fn zero_weights(&self) -> ZeroWeights {
+        self.vg.zero
+    }
+
+    /// Sets Zero Weights.
+    pub fn set_zero_weights(&mut self, zero: ZeroWeights) {
+        self.vg.zero = zero;
+    }
+
+    /// The weight Assign gives.
+    pub fn vertex_group_weight(&self) -> f32 {
+        self.vg.weight
+    }
+
+    /// Sets the weight Assign gives (0 to 1).
+    pub fn set_vertex_group_weight(&mut self, w: f32) {
+        if w.is_finite() {
+            self.vg.weight = w.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Tells the canvas whether the Vertex Groups tab is open (each frame).
+    pub fn set_vertex_groups_open(&mut self, open: bool) {
+        self.vg.panel_open = open;
+    }
+
+    /// The bottom line's procedure hint while the tab is open.
+    pub fn vertex_group_hint(&self) -> Option<&'static str> {
+        if !self.vg.panel_open || self.mode != Mode::Edit {
+            return None;
+        }
+        let Some(g) = self.active_vertex_group() else {
+            return Some(if self.active().vertex_group_count() == 0 {
+                "Add a Group With +"
+            } else {
+                "Click a Group to Make It Active"
+            });
+        };
+        if self.active().vertex_group(g).is_some_and(|x| x.locked()) {
+            return Some(smith_model::VERTEX_GROUP_LOCKED);
+        }
+        Some(if self.vg_selected_vertices().is_empty() {
+            "Select Points, Then Assign"
+        } else {
+            "Assign at the Weight, or Remove"
+        })
+    }
+
+    /// Runs a vertex group change as one undo step named `name`. Weights
+    /// change no geometry, so nothing is rebuilt.
+    fn vertex_group_op<R>(&mut self, name: &str, op: impl FnOnce(&mut Entities) -> R) -> Option<R> {
+        let ctx = self.ctx;
+        match self
+            .document
+            .transaction(name, |d| Ok(op(active_mut(d, ctx)?)))
+        {
+            Ok(r) => Some(r),
+            Err(e) => {
+                self.message = Some(format!("Couldn't {}: {e}.", name.to_lowercase()));
+                None
+            }
+        }
+    }
+
+    /// The vertices the selection covers.
+    fn vg_selected_vertices(&self) -> Vec<VertexId> {
+        self.active().selected_vertices(&self.selection)
+    }
+
+    /// The active group, unless it is locked (then the bottom line says
+    /// so and `None` is returned).
+    fn unlocked_active_group(&mut self) -> Option<VertexGroupId> {
+        let g = self.active_vertex_group()?;
+        if self.active().vertex_group(g).is_some_and(|x| x.locked()) {
+            self.message = Some(smith_model::VERTEX_GROUP_LOCKED.into());
+            return None;
+        }
+        Some(g)
+    }
+
+    /// + : an empty group, named as Blender names them, made active.
+    pub fn add_vertex_group(&mut self) {
+        if let Some(g) = self.vertex_group_op("Add Vertex Group", |e| {
+            let name = e.next_vertex_group_name();
+            e.add_vertex_group(&name)
+        }) {
+            self.set_active_vertex_group(g);
+        }
+    }
+
+    /// − : the active group goes, with its weights; the one above it (or
+    /// the new first) becomes active.
+    pub fn remove_vertex_group(&mut self) {
+        let Some(g) = self.active_vertex_group() else {
+            return;
+        };
+        let ids: Vec<VertexGroupId> = self.active().vertex_group_ids().collect();
+        let at = ids.iter().position(|x| *x == g).unwrap_or(0);
+        self.vertex_group_op("Delete Vertex Group", |e| e.remove_vertex_group(g));
+        let left: Vec<VertexGroupId> = self.active().vertex_group_ids().collect();
+        self.vg.active = left.get(at.saturating_sub(1)).copied();
+    }
+
+    /// Renames group `g`; a name taken gets a number, as in Blender.
+    pub fn rename_vertex_group(&mut self, g: VertexGroupId, name: &str) {
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        self.vertex_group_op("Rename Vertex Group", |e| e.rename_vertex_group(g, &name));
+    }
+
+    /// The padlock: locks or unlocks group `g`'s weights.
+    pub fn set_vertex_group_locked(&mut self, g: VertexGroupId, locked: bool) {
+        self.vertex_group_op("Lock Vertex Group", |e| {
+            e.set_vertex_group_locked(g, locked)
+        });
+    }
+
+    /// ▲ ▼: moves the active group up or down the list.
+    pub fn move_vertex_group(&mut self, up: bool) {
+        let Some(g) = self.active_vertex_group() else {
+            return;
+        };
+        self.vertex_group_op("Move Vertex Group", |e| e.move_vertex_group(g, up));
+    }
+
+    /// Assign: the selected vertices join the active group at Weight.
+    pub fn assign_vertex_group(&mut self) {
+        let Some(g) = self.unlocked_active_group() else {
+            return;
+        };
+        let vertices = self.vg_selected_vertices();
+        if vertices.is_empty() {
+            self.message = Some("Select Points, Then Assign".into());
+            return;
+        }
+        let w = self.vg.weight;
+        if self
+            .vertex_group_op("Assign to Vertex Group", |e| {
+                e.assign_to_vertex_group(g, &vertices, w);
+            })
+            .is_some()
+        {
+            self.message = Some(format!(
+                "{} at {}",
+                counted(vertices.len(), "Vertex", "Vertices"),
+                format_weight(w)
+            ));
+        }
+    }
+
+    /// Remove: the selected vertices leave the active group.
+    pub fn remove_from_vertex_group(&mut self) {
+        let Some(g) = self.unlocked_active_group() else {
+            return;
+        };
+        let vertices = self.vg_selected_vertices();
+        if vertices.is_empty() {
+            return;
+        }
+        self.vertex_group_op("Remove from Vertex Group", |e| {
+            e.remove_from_vertex_groups(&[g], &vertices);
+        });
+    }
+
+    /// Select: adds, in the select mode, what the active group's vertices
+    /// make up (as a box picking them would).
+    pub fn select_vertex_group(&mut self) {
+        let Some(g) = self.active_vertex_group() else {
+            return;
+        };
+        let items = self.active().vertex_group_select(&[g], self.select_kind);
+        self.select(items, SelectMode::Add);
+    }
+
+    /// Deselect: takes away everything with a vertex in the active group.
+    pub fn deselect_vertex_group(&mut self) {
+        let Some(g) = self.active_vertex_group() else {
+            return;
+        };
+        let items = self.active().vertex_group_deselect(&[g]);
+        self.select(items, SelectMode::Remove);
+    }
+
+    /// An item of the specials menu (▾).
+    pub fn vertex_group_special(&mut self, item: VertexGroupSpecial) {
+        let active = self.active_vertex_group();
+        match item {
+            VertexGroupSpecial::SortByName => {
+                self.vertex_group_op("Sort Vertex Groups", Entities::sort_vertex_groups_by_name);
+            }
+            VertexGroupSpecial::Copy => {
+                let Some(g) = active else { return };
+                if let Some(Some(copy)) =
+                    self.vertex_group_op("Copy Vertex Group", |e| e.copy_vertex_group(g))
+                {
+                    self.set_active_vertex_group(copy);
+                }
+            }
+            VertexGroupSpecial::Mirror => {
+                let Some(g) = active else { return };
+                self.vertex_group_op("Mirror Vertex Group", |e| e.mirror_vertex_group(g));
+            }
+            VertexGroupSpecial::RemoveFromAll => {
+                if self.unlocked_active_group().is_none() && active.is_some() {
+                    return;
+                }
+                let vertices = self.vg_selected_vertices();
+                self.vertex_group_op("Remove from All Groups", |e| {
+                    e.remove_from_all_vertex_groups(&vertices);
+                });
+            }
+            VertexGroupSpecial::ClearActive => {
+                let Some(g) = self.unlocked_active_group() else {
+                    return;
+                };
+                self.vertex_group_op("Clear Active Group", |e| e.clear_vertex_group(g));
+            }
+            VertexGroupSpecial::DeleteUnlocked => {
+                self.vertex_group_op("Delete All Unlocked Groups", |e| {
+                    e.remove_all_vertex_groups(true);
+                });
+            }
+            VertexGroupSpecial::DeleteAll => {
+                self.vertex_group_op("Delete All Groups", |e| e.remove_all_vertex_groups(false));
+            }
+            VertexGroupSpecial::LockAll => {
+                self.vertex_group_op("Lock All", |e| e.lock_vertex_groups(Some(true)));
+            }
+            VertexGroupSpecial::UnlockAll => {
+                self.vertex_group_op("Unlock All", |e| e.lock_vertex_groups(Some(false)));
+            }
+            VertexGroupSpecial::LockInvert => {
+                self.vertex_group_op("Lock Invert All", |e| e.lock_vertex_groups(None));
+            }
+        }
+    }
+
+    /// View → Vertex Group Weights: the active group's weight on every
+    /// vertex of the open context, in Blender's colours (blue 0, green 0.5,
+    /// red 1); with Zero Weights, the vertices with no weight black.
+    fn draw_weights(&self, ui: &Ui) {
+        if !self.weights_showing() {
+            return;
+        }
+        let Some(g) = self.active_vertex_group() else {
+            return;
+        };
+        let painter = ui.painter();
+        let e = self.active();
+        for v in e.vertex_ids() {
+            let Some(x) = e.vertex(v) else { continue };
+            let colour = match (x.weight(g), self.vg.zero) {
+                (Some(w), _) => weight_colour(w),
+                (None, ZeroWeights::Active) => Color32::BLACK,
+                (None, ZeroWeights::All) if x.weights().is_empty() => Color32::BLACK,
+                (None, _) => weight_colour(0.0),
+            };
+            if let Some(s) = self.to_screen(x.position()) {
+                let c = pos2(s.x as f32, s.y as f32);
+                if self.rect.contains(c) {
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(c, Vec2::splat(6.0)),
+                        0.0,
+                        colour,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whether the weights are drawn: Edit mode, View → Vertex Group
+    /// Weights on, and an active group here.
+    fn weights_showing(&self) -> bool {
+        self.vg.show && self.mode == Mode::Edit && self.active_vertex_group().is_some()
+    }
+}
+
+/// A weight as shown: up to three places, no trailing zeros.
+fn format_weight(w: f32) -> String {
+    let s = format!("{w:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    s.to_owned()
+}
+
 fn active_mut(d: &mut Document, ctx: Option<DefinitionId>) -> Result<&mut Entities, ModelError> {
     d.context_entities_mut(ctx).ok_or(ModelError::NoSuchEntity)
 }
@@ -7025,6 +8752,9 @@ fn run_draw(
 /// Adds the groups and components of `entities` (placed at `outer`) to
 /// `mesh` while a group is being edited: those on the open `path` are
 /// entered, the innermost drawn with `selection`, the rest faded.
+/// `laid_out`: inside a group cut by its own section plane, so groups are
+/// laid out rather than drawn as copies.
+#[allow(clippy::too_many_arguments)]
 fn append_path(
     mesh: &mut SceneMesh,
     doc: &Document,
@@ -7033,13 +8763,22 @@ fn append_path(
     outer: &DMat4,
     selection: &Selection,
     cuts: bool,
+    laid_out: bool,
 ) {
+    // Laid out (not drawn as copies) inside a group cut by its own plane.
+    let add = |mesh: &mut SceneMesh, inst: &Instance, at: &DMat4, shown, laid: bool| {
+        if laid {
+            append_laid_out(mesh, doc, inst, at, shown, cuts, 0);
+        } else {
+            append_instance(mesh, doc, inst, at, shown, cuts, 0);
+        }
+    };
     for id in entities.instance_ids() {
         let Some(inst) = entities.instance(id) else {
             continue;
         };
         if path.first() != Some(&id) {
-            append_instance(mesh, doc, inst, outer, Shown::Faded, cuts, 0);
+            add(mesh, inst, outer, Shown::Faded, laid_out);
             continue;
         }
         let Some(inside) = doc.context(Some(inst.definition)) else {
@@ -7048,6 +8787,9 @@ fn append_path(
         let m = *outer * inst.transform;
         let rest = &path[1..];
         let start = (mesh.faces.len(), mesh.edges.len(), mesh.styled.len());
+        // Cut by its own section plane: what it holds is laid out, to be
+        // clipped with it.
+        let laid = laid_out || (cuts && inside.active_section().is_some());
         if rest.is_empty() {
             mesh.append_with(inside, &m, Shown::Plain, Some(selection));
             for nid in inside.instance_ids() {
@@ -7057,12 +8799,12 @@ fn append_path(
                     } else {
                         Shown::Plain
                     };
-                    append_instance(mesh, doc, n, &m, shown, cuts, 0);
+                    add(mesh, n, &m, shown, laid);
                 }
             }
         } else {
             mesh.append(inside, &m, Shown::Faded);
-            append_path(mesh, doc, inside, rest, &m, selection, cuts);
+            append_path(mesh, doc, inside, rest, &m, selection, cuts, laid);
         }
         if cuts {
             cut_group(mesh, doc, inside, &m, start);
@@ -7083,8 +8825,43 @@ fn visibility(doc: &Document) -> Visibility {
 }
 
 /// Adds instance `inst` (placed inside a context at `outer`) and the
-/// instances nested in its definition to `mesh`.
+/// instances nested in its definition to `mesh`, each as a copy of its
+/// definition's geometry ([`SceneMesh::append_copy`]). A group cut by its own
+/// section plane, while cuts are on, is laid out in full instead, with
+/// everything in it, so it can be clipped.
 fn append_instance(
+    mesh: &mut SceneMesh,
+    doc: &Document,
+    inst: &Instance,
+    outer: &DMat4,
+    shown: Shown,
+    cuts: bool,
+    depth: u32,
+) {
+    if inst.hidden || !mesh.visibility.shows(inst.layer) {
+        return;
+    }
+    let Some(inside) = doc.context(Some(inst.definition)) else {
+        return;
+    };
+    if cuts && inside.active_section().is_some() {
+        append_laid_out(mesh, doc, inst, outer, shown, cuts, depth);
+        return;
+    }
+    let m = *outer * inst.transform;
+    mesh.append_copy(inst.definition, inside, &m, shown);
+    if depth < 64 {
+        for id in inside.instance_ids() {
+            if let Some(n) = inside.instance(id) {
+                append_instance(mesh, doc, n, &m, shown, cuts, depth + 1);
+            }
+        }
+    }
+}
+
+/// As [`append_instance`], with `inst` and everything in it laid out in the
+/// mesh's own buffers, then cut by its section planes.
+fn append_laid_out(
     mesh: &mut SceneMesh,
     doc: &Document,
     inst: &Instance,
@@ -7105,7 +8882,7 @@ fn append_instance(
     if depth < 64 {
         for id in inside.instance_ids() {
             if let Some(n) = inside.instance(id) {
-                append_instance(mesh, doc, n, &m, shown, cuts, depth + 1);
+                append_laid_out(mesh, doc, n, &m, shown, cuts, depth + 1);
             }
         }
     }
@@ -7452,6 +9229,153 @@ mod tests {
         assert!((c.overlay_scale - 1.0).abs() < f32::EPSILON);
     }
 
+    /// Draws a 50 mm box at each of `places`: as copies of one group, or
+    /// as loose geometry. The picture, 400 × 300.
+    fn boxes_picture(
+        places: &[DMat4],
+        as_copies: bool,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+    ) -> Vec<u8> {
+        let mut c = Canvas::new(None);
+        let s = [
+            DVec3::ZERO,
+            DVec3::new(50.0, 0.0, 0.0),
+            DVec3::new(50.0, 50.0, 0.0),
+            DVec3::new(0.0, 50.0, 0.0),
+        ];
+        let up = DVec3::new(0.0, 0.0, 50.0);
+        let add_box = |e: &mut Entities, m: &DMat4| {
+            let at = |p: DVec3| m.transform_point3(p);
+            for i in 0..4 {
+                let (a, b) = (s[i], s[(i + 1) % 4]);
+                e.add_line(at(a), at(b)).unwrap();
+                e.add_line(at(a + up), at(b + up)).unwrap();
+                e.add_line(at(a), at(a + up)).unwrap();
+            }
+        };
+        c.document
+            .transaction("setup", |d| {
+                if as_copies {
+                    let def = d.create_definition("Box", DefinitionKind::Group);
+                    add_box(d.context_entities_mut(Some(def)).unwrap(), &DMat4::IDENTITY);
+                    for m in places {
+                        d.add_instance(None, def, *m, "")?;
+                    }
+                } else {
+                    for m in places {
+                        add_box(d.root_mut(), m);
+                    }
+                }
+                Ok::<_, smith_model::ModelError>(())
+            })
+            .unwrap();
+        c.rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 150.0));
+        c.camera.zoom_extents(
+            (
+                DVec3::new(-50.0, -50.0, 0.0),
+                DVec3::new(250.0, 150.0, 110.0),
+            ),
+            1.2,
+        );
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        c.picture_on(&ctx, gpu, 400, 300, false).unwrap()
+    }
+
+    #[test]
+    fn group_copies_draw_as_their_geometry_laid_out() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no GPU adapter: picture not rendered");
+            return;
+        };
+        let places = [
+            DMat4::IDENTITY,
+            DMat4::from_translation(DVec3::new(120.0, 0.0, 0.0)),
+            DMat4::from_translation(DVec3::new(0.0, 80.0, 0.0))
+                * DMat4::from_scale(DVec3::splat(0.5)),
+        ];
+        let copies = boxes_picture(&places, true, (&device, &queue));
+        let loose = boxes_picture(&places, false, (&device, &queue));
+        let background = [copies[0], copies[1], copies[2]];
+        let drawn = |px: &[u8]| {
+            px.as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[..3] != background[..])
+                .count()
+        };
+        let differ = copies
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(loose.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 24))
+            .count();
+        if let Some(out) = std::env::var_os("SKETCHSMITH_PICTURE_OUT") {
+            let out = std::path::PathBuf::from(out);
+            smith_io::export::write_png(&out.with_extension("copies.png"), 400, 300, &copies)
+                .unwrap();
+            smith_io::export::write_png(&out.with_extension("loose.png"), 400, 300, &loose)
+                .unwrap();
+        }
+        assert!(drawn(&copies) > 1500, "the boxes are drawn");
+        assert!(
+            differ * 100 < drawn(&loose),
+            "{differ} of {} pixels differ",
+            drawn(&loose)
+        );
+    }
+
+    /// Builds the display of `200 Tubes System.skp` (beside the project
+    /// folder, not shipped), reporting its size and the peak memory. Run it
+    /// under the memory cap:
+    ///
+    /// ```text
+    /// systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0 \
+    ///     cargo test -p sketchsmith --release the_200_tubes -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs 200 Tubes System.skp beside the project; run under the memory cap"]
+    fn the_200_tubes_model_displays_within_the_memory_cap() {
+        use smith_io::import::{ImportFormat, ImportOptions, place, read_import};
+        let peak = || {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmHWM:"))
+                        .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+                })
+                .map_or(0.0, |kib| kib / 1024.0)
+        };
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../200 Tubes System.skp");
+        let options = ImportOptions::for_format(ImportFormat::Skp);
+        let imported = read_import(&path, ImportFormat::Skp, &options).expect("import");
+        let mut c = Canvas::new(None);
+        c.document
+            .transaction("Import", |d| place(d, None, DMat4::IDENTITY, &imported))
+            .expect("place");
+        drop(imported);
+        let after_import = peak();
+        let start = std::time::Instant::now();
+        let mesh = c.build_mesh(&Selection::new());
+        let took = start.elapsed();
+        let group_faces: usize = mesh.groups.iter().map(|g| g.faces.len()).sum();
+        println!(
+            "groups {}, copies {}, group face vertices {group_faces}, own face vertices {}, \
+             built in {took:.2?}, peak {after_import:.0} MiB after import, {:.0} MiB after display",
+            mesh.groups.len(),
+            mesh.copies.len(),
+            mesh.faces.len(),
+            peak(),
+        );
+        assert!(mesh.copies.len() > 9000);
+        assert!(peak() < 2048.0);
+    }
+
     /// A canvas with a 50 mm box on Base and a second box on layer `Far`,
     /// and a Render that hides `Far` and looks down from above. The canvas
     /// itself shows everything, from the default view.
@@ -7604,6 +9528,184 @@ mod tests {
         assert_eq!(c.document.root().edge_count(), 0);
         c.document.undo();
         assert_eq!(c.document.root().face_count(), 1);
+    }
+
+    #[test]
+    fn shapes_take_only_what_shows_in_shaded_and_join_by_mode() {
+        let mut c = Canvas::new(None);
+        c.document
+            .transaction("box", |d| {
+                let r = d.root_mut();
+                let s = [
+                    DVec3::ZERO,
+                    DVec3::new(50.0, 0.0, 0.0),
+                    DVec3::new(50.0, 50.0, 0.0),
+                    DVec3::new(0.0, 50.0, 0.0),
+                ];
+                let up = DVec3::new(0.0, 0.0, 50.0);
+                for i in 0..4 {
+                    let (a, b) = (s[i], s[(i + 1) % 4]);
+                    r.add_line(a, b)?;
+                    r.add_line(a + up, b + up)?;
+                    r.add_line(a, a + up)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(c.document.root().face_count(), 6);
+        c.rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let bounds = c.document.model_bounds().unwrap();
+        c.camera.zoom_extents(bounds, 1.5);
+        c.rebuild_snap();
+        c.select_kind = SelectKind::Faces;
+        let faces = |picked: &[Pickable]| {
+            picked
+                .iter()
+                .filter(|p| matches!(p, Pickable::Face(_)))
+                .count()
+        };
+        let (a, b) = (Pos2::ZERO, Pos2::new(400.0, 300.0));
+        // Shaded: the box's hidden faces stay out of a window round it all.
+        let shaded = c.rect_select(a, b, false);
+        assert!(
+            faces(&shaded) >= 1 && faces(&shaded) < 6,
+            "{}",
+            faces(&shaded)
+        );
+        // X-Ray: front and back alike.
+        c.edit_style.faces = FaceStyle::XRay;
+        assert_eq!(faces(&c.rect_select(a, b, false)), 6);
+        // A lasso round the whole canvas, counterclockwise as seen: a window.
+        let lasso = vec![
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.0, 299.0),
+            DVec2::new(399.0, 299.0),
+            DVec2::new(399.0, 1.0),
+        ];
+        assert!(smith_infer::select::lasso_is_window(&lasso));
+        let shape = smith_infer::select::Shape::Lasso(lasso);
+        assert_eq!(faces(&c.shape_select(&shape, false)), 6);
+        // Intersect keeps only what both hold.
+        let all = c.rect_select(a, b, false);
+        let one = all
+            .iter()
+            .copied()
+            .find(|p| matches!(p, Pickable::Face(_)))
+            .unwrap();
+        c.select(vec![one], SelectMode::Replace);
+        c.set_select_shape(SelectShape::Box);
+        c.set_shape_mode(SelectShape::Box, ShapeMode::Intersect);
+        c.select(all, c.shape_mode(SelectShape::Box).select_mode());
+        assert_eq!(c.selection.len(), 1);
+        assert!(c.selection.contains(one));
+        // Circle has no Difference or Intersect.
+        c.set_shape_mode(SelectShape::Circle, ShapeMode::Intersect);
+        assert_eq!(c.shape_mode(SelectShape::Circle), ShapeMode::Set);
+        // Tweak again from the action.
+        c.apply(Action::SelectTool);
+        assert_eq!(c.select_shape(), SelectShape::Tweak);
+    }
+
+    #[test]
+    fn vertex_groups_as_blender_one_active_group_and_the_lock() {
+        let mut c = Canvas::new(None);
+        c.document
+            .transaction("setup", |d| {
+                d.root_mut().add_polyline(
+                    &[
+                        DVec3::ZERO,
+                        DVec3::X * 10.0,
+                        DVec3::new(10.0, 10.0, 0.0),
+                        DVec3::Y * 10.0,
+                    ],
+                    true,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        c.set_vertex_groups_open(true);
+        assert_eq!(c.vertex_group_hint(), Some("Add a Group With +"));
+        // + adds an empty group, made active.
+        c.add_vertex_group();
+        let g = c.active_vertex_group().expect("made active");
+        assert_eq!(c.document.root().vertex_group(g).unwrap().name(), "Group");
+        assert_eq!(c.document.root().vertex_group_size(g), 0);
+        assert_eq!(c.vertex_group_hint(), Some("Select Points, Then Assign"));
+        // Assign fills it at the Weight.
+        let face = c.document.root().face_ids().next().unwrap();
+        c.select(vec![Pickable::Face(face)], SelectMode::Replace);
+        assert_eq!(
+            c.vertex_group_hint(),
+            Some("Assign at the Weight, or Remove")
+        );
+        c.set_vertex_group_weight(0.25);
+        c.assign_vertex_group();
+        let e = c.document.root();
+        assert!(
+            e.vertex_ids()
+                .all(|v| e.vertex(v).unwrap().weight(g) == Some(0.25))
+        );
+        // A second group: + makes it active; a click makes the first active again.
+        c.add_vertex_group();
+        let h = c.active_vertex_group().unwrap();
+        assert_ne!(g, h);
+        assert_eq!(
+            c.document.root().vertex_group(h).unwrap().name(),
+            "Group.001"
+        );
+        c.set_active_vertex_group(g);
+        // ▲ ▼ move the active group.
+        c.move_vertex_group(false);
+        let order: Vec<_> = c.vertex_groups().into_iter().map(|r| r.0).collect();
+        assert_eq!(order, [h, g]);
+        // Locked: Assign, Remove, Clear Active Group, Remove from All Groups
+        // refused with Blender's message; Select still works.
+        c.set_vertex_group_locked(g, true);
+        assert_eq!(
+            c.vertex_group_hint(),
+            Some(smith_model::VERTEX_GROUP_LOCKED)
+        );
+        let rev = c.document.revision();
+        c.remove_from_vertex_group();
+        c.vertex_group_special(VertexGroupSpecial::ClearActive);
+        c.vertex_group_special(VertexGroupSpecial::RemoveFromAll);
+        c.assign_vertex_group();
+        assert_eq!(c.message(), Some(smith_model::VERTEX_GROUP_LOCKED));
+        assert_eq!(c.document.revision(), rev);
+        assert_eq!(c.document.root().vertex_group_size(g), 4);
+        c.select(Vec::new(), SelectMode::Replace);
+        c.select_kind = SelectKind::Faces;
+        c.select_vertex_group();
+        assert!(c.selection.contains(Pickable::Face(face)));
+        c.deselect_vertex_group();
+        assert!(c.selection.is_empty());
+        // Copy keeps the lock and becomes active; Delete All Unlocked keeps both.
+        c.vertex_group_special(VertexGroupSpecial::Copy);
+        let k = c.active_vertex_group().unwrap();
+        assert_eq!(
+            c.document.root().vertex_group(k).unwrap().name(),
+            "Group_copy"
+        );
+        c.vertex_group_special(VertexGroupSpecial::DeleteUnlocked);
+        let names: Vec<String> = c.vertex_groups().into_iter().map(|r| r.1).collect();
+        assert_eq!(names, ["Group", "Group_copy"]);
+        // − deletes the active group; the one above becomes active.
+        c.vertex_group_special(VertexGroupSpecial::UnlockAll);
+        c.remove_vertex_group();
+        assert_eq!(c.active_vertex_group(), Some(g));
+        c.vertex_group_special(VertexGroupSpecial::DeleteAll);
+        assert_eq!(c.document.root().vertex_group_count(), 0);
+        // View → Vertex Group Weights is the canvas's, not the tab's.
+        c.set_vertex_groups_open(false);
+        c.set_show_weights(true);
+        c.set_zero_weights(ZeroWeights::Active);
+        assert!(c.show_weights() && c.zero_weights() == ZeroWeights::Active);
+        assert_eq!(c.vertex_group_hint(), None);
+        assert_eq!(format_weight(0.5), "0.5");
+        assert_eq!(format_weight(1.0), "1");
+        assert_eq!(weight_colour(0.0), Color32::from_rgb(0, 0, 255));
+        assert_eq!(weight_colour(0.5), Color32::from_rgb(0, 255, 0));
+        assert_eq!(weight_colour(1.0), Color32::from_rgb(255, 0, 0));
     }
 
     #[test]
@@ -7983,6 +10085,289 @@ mod tests {
         let any = c.matching(&ByType::default());
         assert!(any.iter().all(|p| !matches!(p, Pickable::Vertex(_))));
         assert_eq!(any.len(), 5);
+    }
+
+    #[test]
+    fn the_pivot_point_gives_each_choice_its_centre() {
+        let mut c = with_square();
+        let e = c.document.root();
+        let face = e.face_ids().next().unwrap();
+        let corner = e.find_vertex(DVec3::ZERO).unwrap();
+        let far = e.find_vertex(DVec3::new(10.0, 10.0, 0.0)).unwrap();
+        // Select the face, then Ctrl+click a corner: the corner is active.
+        c.select(vec![Pickable::Face(face)], SelectMode::Replace);
+        c.make_active(Pickable::Face(face));
+        c.select(vec![Pickable::Vertex(corner)], SelectMode::Add);
+        c.make_active(Pickable::Vertex(corner));
+        let items = c.selection.ordered();
+        // Point Clicked and Bounding Box Center leave the point to the tool.
+        assert_eq!(c.pivot_centre(&items), None);
+        c.set_pivot_point(PivotPoint::BoundingBox);
+        assert_eq!(c.pivot_centre(&items), None);
+        // Median Point: the average of the face's four corners and the
+        // corner again.
+        c.set_pivot_point(PivotPoint::MedianPoint);
+        let m = c.pivot_centre(&items).unwrap();
+        assert!((m - DVec3::new(5.0, 5.0, 0.0)).length() < 1e-9, "{m:?}");
+        // Active Element: the corner; Ctrl+click the face again: its centre.
+        c.set_pivot_point(PivotPoint::ActiveElement);
+        assert_eq!(c.pivot_centre(&items), Some(DVec3::ZERO));
+        c.select(vec![Pickable::Face(face)], SelectMode::Add);
+        c.make_active(Pickable::Face(face));
+        assert_eq!(c.pivot_centre(&items), Some(DVec3::new(5.0, 5.0, 0.0)));
+        // Shift+click the active face: the corner is active again.
+        c.select(vec![Pickable::Face(face)], SelectMode::Remove);
+        assert_eq!(c.selection.active(), Some(Pickable::Vertex(corner)));
+        // Nothing active: the median point.
+        c.select(vec![Pickable::Vertex(far)], SelectMode::Replace);
+        assert_eq!(c.selection.active(), None);
+        assert_eq!(
+            c.pivot_centre(&c.selection.ordered()),
+            Some(DVec3::new(10.0, 10.0, 0.0))
+        );
+        // 3D Cursor: the cursor's location, in the open context.
+        c.set_cursor_location(DVec3::new(3.0, 4.0, 5.0));
+        c.set_pivot_point(PivotPoint::Cursor3D);
+        assert_eq!(c.pivot_centre(&[]), Some(DVec3::new(3.0, 4.0, 5.0)));
+        c.set_pivot_point(PivotPoint::PointClicked);
+        // The pie on `.`: its sectors map to the choices, the free ones to none.
+        c.apply(Action::PivotPie);
+        assert!(c.pie_requested && c.pie_kind == PieKind::Pivot);
+        let centre = Pos2::new(100.0, 100.0);
+        let pick = |dx: f32, dy: f32| c.pie_choice(centre, centre + egui::vec2(dx, dy));
+        assert_eq!(
+            pick(-60.0, 0.0).map(|i| PIVOT_PIE[i].2),
+            Some(PivotPoint::BoundingBox)
+        );
+        assert_eq!(
+            pick(0.0, -60.0).map(|i| PIVOT_PIE[i].2),
+            Some(PivotPoint::MedianPoint)
+        );
+        assert_eq!(
+            pick(0.0, 60.0).map(|i| PIVOT_PIE[i].2),
+            Some(PivotPoint::IndividualOrigins)
+        );
+        assert_eq!(pick(45.0, 45.0), None);
+        // Every choice has an icon.
+        assert!(
+            PivotPoint::ALL
+                .iter()
+                .all(|p| crate::icons::NAMES.contains(&p.name()))
+        );
+    }
+
+    #[test]
+    fn the_snap_pie_moves_the_cursor_and_the_selection() {
+        let mut c = with_square();
+        let face = c.document.root().face_ids().next().unwrap();
+        // Cursor to Selected: the face's middle (its corners' median).
+        c.select(vec![Pickable::Face(face)], SelectMode::Replace);
+        c.snap(Snap::CursorToSelected);
+        assert!((c.cursor_location() - DVec3::new(5.0, 5.0, 0.0)).length() < 1e-9);
+        // Cursor to Active: a vertex made active.
+        let corner = c.document.root().find_vertex(DVec3::ZERO).unwrap();
+        c.select(vec![Pickable::Vertex(corner)], SelectMode::Add);
+        c.make_active(Pickable::Vertex(corner));
+        c.snap(Snap::CursorToActive);
+        assert_eq!(c.cursor_location(), DVec3::ZERO);
+        // Selection to Cursor (Keep Offset): the square moved whole, its
+        // median onto the cursor.
+        c.set_cursor_location(DVec3::new(20.0, 0.0, 0.0));
+        c.select(vec![Pickable::Face(face)], SelectMode::Replace);
+        c.snap(Snap::SelectionToCursorKeep);
+        assert_eq!(c.message(), Some("Selection to Cursor (Keep Offset)"));
+        let e = c.document.root();
+        assert!(e.find_vertex(DVec3::new(15.0, -5.0, 0.0)).is_some());
+        assert!(e.find_vertex(DVec3::new(25.0, 5.0, 0.0)).is_some());
+        // One undo step.
+        c.undo();
+        assert!(c.document.root().find_vertex(DVec3::ZERO).is_some());
+        // Cursor to World Origin; the pie opens only in Edit mode.
+        c.snap(Snap::CursorToOrigin);
+        assert_eq!(c.cursor_location(), DVec3::ZERO);
+        c.apply(Action::SnapPie);
+        assert!(c.pie_requested && c.pie_kind == PieKind::Snap);
+        // Its sectors: N Selection to Cursor, S Cursor to Selected; W none.
+        let centre = Pos2::new(100.0, 100.0);
+        let pick = |dx: f32, dy: f32| c.pie_choice(centre, centre + egui::vec2(dx, dy));
+        assert_eq!(
+            pick(0.0, -60.0).map(|i| SNAP_PIE[i].2),
+            Some(Snap::SelectionToCursor)
+        );
+        assert_eq!(
+            pick(0.0, 60.0).map(|i| SNAP_PIE[i].2),
+            Some(Snap::CursorToSelected)
+        );
+        assert_eq!(pick(-60.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_placed_cursor_lands_under_the_pointer() {
+        let mut c = with_square();
+        c.rect = Rect::from_min_size(Pos2::new(0.0, 30.0), egui::vec2(800.0, 600.0));
+        let bounds = c.document.model_bounds().unwrap();
+        c.camera.zoom_extents(bounds, c.aspect());
+        c.rebuild_snap();
+        for pos in [
+            Pos2::new(400.0, 330.0),
+            Pos2::new(150.0, 100.0),
+            Pos2::new(700.0, 500.0),
+        ] {
+            c.place_cursor(pos);
+            let s = c.to_screen(c.cursor_location()).unwrap();
+            let back = Pos2::new(s.x as f32, s.y as f32);
+            assert!(back.distance(pos) < 0.5, "{pos:?} came back at {back:?}");
+        }
+    }
+
+    #[test]
+    fn set_origin_moves_the_origin_or_the_geometry() {
+        let mut c = Canvas::new(None);
+        // A 10 mm box made a group at the model's origin.
+        let inst = c
+            .document
+            .transaction("box", |d| {
+                let def = d.create_definition("Box", DefinitionKind::Group);
+                let g = d
+                    .definition_entities_mut(def)
+                    .ok_or(ModelError::NoSuchEntity)?;
+                let s = [
+                    DVec3::ZERO,
+                    DVec3::X * 10.0,
+                    DVec3::new(10.0, 10.0, 0.0),
+                    DVec3::Y * 10.0,
+                ];
+                let up = DVec3::Z * 10.0;
+                for i in 0..4 {
+                    let (a, b) = (s[i], s[(i + 1) % 4]);
+                    g.add_line(a, b)?;
+                    g.add_line(a + up, b + up)?;
+                    g.add_line(a, a + up)?;
+                }
+                d.add_instance(None, def, DMat4::IDENTITY, "Box")
+            })
+            .unwrap();
+        c.after_change();
+        let origin_of = |c: &Canvas| {
+            c.document
+                .root()
+                .instance(inst)
+                .unwrap()
+                .transform
+                .w_axis
+                .truncate()
+        };
+        let middle = DVec3::splat(5.0);
+        // Origin to Geometry: the box's middle; the box stays where it was.
+        c.set_origin(inst, 1);
+        assert!(
+            (origin_of(&c) - middle).length() < 1e-9,
+            "{:?}",
+            origin_of(&c)
+        );
+        let bounds = c.document.model_bounds().unwrap();
+        assert!((bounds.0 - DVec3::ZERO).length() < 1e-9);
+        // Origin to 3D Cursor.
+        c.set_cursor_location(DVec3::new(0.0, 0.0, 0.0));
+        c.set_origin(inst, 2);
+        assert!(origin_of(&c).length() < 1e-9);
+        // Origin to Center of Mass (Surface) and (Volume): the middle too.
+        c.set_origin(inst, 3);
+        assert!((origin_of(&c) - middle).length() < 1e-9);
+        c.set_cursor_location(DVec3::ZERO);
+        c.set_origin(inst, 2);
+        c.set_origin(inst, 4);
+        assert!((origin_of(&c) - middle).length() < 1e-9);
+        // Geometry to Origin: the box moves so its middle is on the origin.
+        c.set_cursor_location(DVec3::ZERO);
+        c.set_origin(inst, 2);
+        c.set_origin(inst, 0);
+        let bounds = c.document.model_bounds().unwrap();
+        assert!((bounds.0 + DVec3::splat(5.0)).length() < 1e-9, "{bounds:?}");
+        assert!(origin_of(&c).length() < 1e-9);
+        // An open shape has no volume centre.
+        assert_eq!(volume_centroid(&Entities::new()), Ok(None));
+    }
+
+    #[test]
+    fn select_by_condition_finds_borders_sharp_and_length() {
+        let mut c = with_square();
+        // A 10 mm square face: four border edges.
+        let borders = ByType {
+            condition: Condition::Borders,
+            ..ByType::default()
+        };
+        assert_eq!(c.matching(&borders).len(), 4);
+        // Walls on the square: the rim closes a lid by itself (sticky
+        // geometry), so a 10 mm closed box: all 12 edges sharp (90°), no
+        // border left.
+        c.document
+            .transaction("walls", |d| {
+                let r = d.root_mut();
+                let s = [
+                    DVec3::ZERO,
+                    DVec3::X * 10.0,
+                    DVec3::new(10.0, 10.0, 0.0),
+                    DVec3::Y * 10.0,
+                ];
+                let up = DVec3::Z * 10.0;
+                for i in 0..4 {
+                    r.add_polyline(
+                        &[s[i], s[(i + 1) % 4], s[(i + 1) % 4] + up, s[i] + up],
+                        true,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let sharp = ByType {
+            condition: Condition::Sharp { degrees: 30.0 },
+            ..ByType::default()
+        };
+        assert_eq!(c.document.root().face_count(), 6);
+        assert_eq!(c.matching(&sharp).len(), 12);
+        assert!(c.matching(&borders).is_empty());
+        let steep = ByType {
+            condition: Condition::Sharp { degrees: 95.0 },
+            ..ByType::default()
+        };
+        assert!(c.matching(&steep).is_empty());
+        // None shorter than 10 mm; all 12 longer than 5.
+        let shorter = ByType {
+            condition: Condition::Length {
+                longer: false,
+                mm: 9.0,
+            },
+            ..ByType::default()
+        };
+        assert!(c.matching(&shorter).is_empty());
+        let longer = ByType {
+            condition: Condition::Length {
+                longer: true,
+                mm: 5.0,
+            },
+            ..ByType::default()
+        };
+        assert_eq!(c.matching(&longer).len(), 12);
+        // Invert, Grow and Shrink on the faces.
+        c.set_select_kind(SelectKind::Faces);
+        let floor = c
+            .document
+            .root()
+            .face_ids()
+            .find(|f| c.document.root().face(*f).unwrap().plane().normal().z.abs() > 0.9)
+            .unwrap();
+        c.select(vec![Pickable::Face(floor)], SelectMode::Replace);
+        // Grow: the floor and the four walls (faces sharing a corner).
+        c.apply(Action::GrowSelection);
+        assert_eq!(c.selection.faces().count(), 5);
+        // Shrink: the walls touch the unselected lid; the floor stays.
+        c.apply(Action::ShrinkSelection);
+        assert_eq!(c.selection.faces().count(), 1);
+        assert!(c.selection.contains(Pickable::Face(floor)));
+        c.apply(Action::InvertSelection);
+        assert_eq!(c.selection.faces().count(), 5);
+        assert!(!c.selection.contains(Pickable::Face(floor)));
     }
 
     #[test]
@@ -8568,9 +10953,13 @@ mod tests {
 
     #[test]
     fn pie_directions_match_blender_layout() {
+        let canvas = Canvas::new(None);
         let c = pos2(100.0, 100.0);
-        let pick =
-            |dx: f32, dy: f32| Canvas::pie_choice(c, c + egui::vec2(dx, dy)).map(|i| PIE[i].0);
+        let pick = |dx: f32, dy: f32| {
+            canvas
+                .pie_choice(c, c + egui::vec2(dx, dy))
+                .map(|i| PIE[i].0)
+        };
         assert_eq!(pick(60.0, 0.0), Some("Right"));
         assert_eq!(pick(-60.0, 0.0), Some("Left"));
         assert_eq!(pick(0.0, -60.0), Some("Top"), "screen up");
@@ -8675,6 +11064,73 @@ struct ByType {
     material: Option<Option<MaterialId>>,
     /// The selection it started with (empty: everything here).
     scope: Vec<Pickable>,
+    /// A condition edges must meet (1.4.0).
+    condition: Condition,
+}
+
+/// Select by Condition's conditions (MeshForge's list):
+/// each picks edges. Self-intersecting faces are left to Inspect Faces
+/// (finding and fixing stay apart).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Condition {
+    /// No condition.
+    #[default]
+    Any,
+    /// Sharp Edges: two faces meeting at more than `degrees` (Blender's
+    /// Select Sharp Edges, default 30°).
+    Sharp {
+        /// The angle between the faces' normals, in degrees.
+        degrees: f64,
+    },
+    /// Edge Length: shorter or longer than `mm`.
+    Length {
+        /// Longer (else shorter).
+        longer: bool,
+        /// The length, in mm.
+        mm: f64,
+    },
+    /// Borders: edges with one face.
+    Borders,
+}
+
+impl Condition {
+    /// Its name in the list.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Sharp { .. } => "Sharp Edges",
+            Self::Length { .. } => "Edge Length",
+            Self::Borders => "Borders",
+        }
+    }
+
+    /// Whether edge `x` of `e` meets it.
+    fn holds(self, e: &Entities, x: smith_model::EdgeId) -> bool {
+        let Some(edge) = e.edge(x) else {
+            return false;
+        };
+        match self {
+            Self::Any => true,
+            Self::Sharp { degrees } => match edge.faces() {
+                [a, b] => match (e.face(*a), e.face(*b)) {
+                    (Some(fa), Some(fb)) => {
+                        let (na, nb) = (fa.plane().normal(), fb.plane().normal());
+                        // Faces turned either way round the edge: the angle
+                        // between the surfaces, 0 for flat.
+                        let angle = na.angle_between(nb).to_degrees();
+                        let angle = angle.min(180.0 - angle);
+                        angle > degrees
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            Self::Length { longer, mm } => e
+                .edge_length(x)
+                .is_some_and(|l| if longer { l > mm } else { l < mm }),
+            Self::Borders => edge.faces().len() == 1,
+        }
+    }
 }
 
 /// What the last paint painted.

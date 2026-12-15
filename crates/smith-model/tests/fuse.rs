@@ -1,4 +1,4 @@
-//! SketchSmith — Fuse acceptance tests | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Fuse acceptance tests | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Two overlapping boxes: Union, Difference and Intersect each leave one
 //! closed solid of the right volume, the target gone. Boxes sharing a face

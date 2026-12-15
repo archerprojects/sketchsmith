@@ -1,6 +1,6 @@
 //! # smith-skp
 //!
-//! SketchSmith — SketchUp `.skp` reader | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — SketchUp `.skp` reader | v1.1.0 | Tuesday 15 December 2026
 //!
 //! A pure-Rust port of the OpenSKP parser (MIT, © 2024–2026 Ahsan Mehmood,
 //! <https://github.com/iamahsanmehmood/openskp>). `.skp` files come in two

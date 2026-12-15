@@ -1,4 +1,4 @@
-//! SketchSmith — Bevel tool | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — Bevel tool | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Click edges to bevel (click one again to leave it out), or select them
 //! before starting the tool, then press Enter. Operation Inputs: Width (how

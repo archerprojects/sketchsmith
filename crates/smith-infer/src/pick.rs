@@ -1,4 +1,4 @@
-//! SketchSmith — ray picking | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — ray picking | v1.1.0 | Tuesday 15 December 2026
 //!
 //! Casts a ray from the camera into the model and returns the nearest face hit.
 //! Used by zoom-to-cursor, selection and inference.
@@ -20,6 +20,9 @@ pub struct RayHit {
     pub point: DVec3,
     /// The face that was hit.
     pub face: FaceId,
+    /// The copy of a group the face lies in (an index into the scene's
+    /// placements), or `None` for the context's own face.
+    pub copy: Option<u32>,
 }
 
 /// Casts a ray from `origin` along `dir` and returns the nearest face hit in
@@ -36,6 +39,7 @@ pub fn ray_cast_faces(entities: &Entities, origin: DVec3, dir: DVec3) -> Option<
                     t,
                     point: origin + dir * t,
                     face,
+                    copy: None,
                 });
             }
         }

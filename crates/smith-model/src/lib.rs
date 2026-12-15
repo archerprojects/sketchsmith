@@ -1,6 +1,6 @@
 //! # smith-model
 //!
-//! SketchSmith — document model | v1.0.0 | Thursday 12 November 2026
+//! SketchSmith — document model | v1.1.0 | Tuesday 15 December 2026
 //!
 //! The SketchUp-style geometry model: sticky, non-manifold,
 //! planar geometry stored in a radial-edge structure, with true curves,
@@ -25,6 +25,8 @@
 //!   one cuts the view.
 //! * [`Scene`]s — saved camera, mode and layer visibility — belong to the
 //!   document.
+//! * [`VertexGroup`]s — Blender's vertex groups — belong to a context; each
+//!   [`Vertex`] holds its weight in the groups it is in.
 //! * [`Material`]s belong to the document; a face side's [`Paint`] names one
 //!   and places its texture, alone or through a context's [`Wrap`]. Edges
 //!   carry an [`EdgeMark`] and an optional [`LineStyle`] for Present mode.
@@ -60,10 +62,12 @@ mod merge;
 mod paint;
 mod scenes;
 mod sections;
+mod select_ops;
 mod selection;
 mod shapes;
 mod snapshot;
 mod snapview;
+mod vertex_groups;
 
 pub use annotations::{Anchor, Annotation, AnnotationData, LeaderText};
 pub use autotri::{auto_tri, with_auto_tri};
@@ -78,7 +82,7 @@ pub use fuse::{BooleanOp, NOTHING_LEFT};
 pub use guides::Guide;
 pub use ids::{
     AnnotationId, CurveId, DefinitionId, EdgeId, FaceId, GuideId, InstanceId, LayerId, MaterialId,
-    SceneId, SectionId, VertexId, WrapId,
+    SceneId, SectionId, VertexGroupId, VertexId, WrapId,
 };
 pub use import::{ImportCounts, ImportedEdge};
 pub use intersect::{Against, FaceCuts, FaceShape};
@@ -95,4 +99,5 @@ pub use snapshot::{
     CurveData, DefinitionData, DocumentData, EdgeData, EntitiesData, FaceData, InstanceData,
     LayerData, LoopUse, MappingData, PaintData,
 };
-pub use snapview::SnapView;
+pub use snapview::{MAX_PLACEMENTS, Placement, ScenePlan};
+pub use vertex_groups::{VERTEX_GROUP_LOCKED, VertexGroup};
